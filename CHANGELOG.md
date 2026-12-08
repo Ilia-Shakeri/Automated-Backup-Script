@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Step 6 - Integrity Verification, Checksums, Restore Mode & Optional Encryption
+- Added portable SHA-256 checksum generation (`<archive>.sha256`) and automatic post-backup archive verification (`--no-verify` to opt out).
+- Added standalone `--verify <archive>` mode validating checksums and archive structure.
+- Added `--restore <archive> --to <dir>` mode with `--dry-run` support and pre-extraction path-traversal (`/` and `..`) protection.
+- Added optional OpenSSL AES-256-CBC PBKDF2 encryption (`--encrypt` with `--passphrase-file` or `BACKUP_PASSPHRASE`, never via CLI argv) and fail-fast passphrase validation.
+- Expanded `tests/run_tests.sh` with checksum, tamper-detection, restore round-trip, path-traversal blocking, and encrypted backup/restore tests.
+
 ### Step 5 - Multi-Source Atomic Archiving Engine & Exclusions
 - Upgraded `run_archive` to support multiple `--source` paths cleanly without polluting the caller's working directory (`tar -C` and subshell `cd` for `zip`).
 - Added `--exclude-from` file loader (`load_exclude_file`) supporting comments and uniform exclusions across `tar*` and `zip`.

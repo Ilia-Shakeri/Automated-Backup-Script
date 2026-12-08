@@ -383,6 +383,93 @@ else
   pass "xz not installed; skipping tar.xz test"
 fi
 
+# Test 23: SHA-256 sidecar checksum generated, --verify passes, and tamper detection fails
+mkdir -p "$TMP_DIR/ver_src" "$TMP_DIR/ver_dest" "$TMP_DIR/restore_out"
+printf 'important payload\n' > "$TMP_DIR/ver_src/payload.txt"
+if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/ver_src" -d "$TMP_DIR/ver_dest" -f tar.gz --non-interactive >/dev/null; then
+  ver_arc="$(find "$TMP_DIR/ver_dest" -maxdepth 1 -name 'backup_*.tar.gz' | head -n 1)"
+  if [[ -f "${ver_arc}.sha256" ]] && "$ROOT_DIR/backup.sh" --verify "$ver_arc" >/dev/null; then
+    pass "Backup generates .sha256 sidecar and --verify succeeds"
+  else
+    fail "Missing .sha256 sidecar or --verify failed"
+  fi
+
+  # Corrupt checksum and confirm --verify rejects tampered archive
+  cp "${ver_arc}.sha256" "${ver_arc}.sha256.orig"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$(basename "$ver_arc")" > "${ver_arc}.sha256"
+  if ! "$ROOT_DIR/backup.sh" --verify "$ver_arc" 2>/dev/null; then
+    pass "--verify detects tampered/mismatched checksum"
+  else
+    fail "--verify did not catch checksum mismatch"
+  fi
+  mv -f "${ver_arc}.sha256.orig" "${ver_arc}.sha256"
+
+  # Test 24: --restore --dry-run and full --restore round-trip
+  if "$ROOT_DIR/backup.sh" --restore "$ver_arc" --to "$TMP_DIR/restore_out" --dry-run >/dev/null && [[ ! -e "$TMP_DIR/restore_out/ver_src" ]]; then
+    pass "--restore --dry-run previews without extracting files"
+  else
+    fail "--restore --dry-run failed or wrote files"
+  fi
+
+  if "$ROOT_DIR/backup.sh" --restore "$ver_arc" --to "$TMP_DIR/restore_out" >/dev/null && cmp -s "$TMP_DIR/ver_src/payload.txt" "$TMP_DIR/restore_out/ver_src/payload.txt"; then
+    pass "--restore extracts archive with byte-for-byte fidelity"
+  else
+    fail "--restore failed or content differed"
+  fi
+else
+  fail "Backup creation for verify/restore test failed"
+fi
+
+# Test 25: Path traversal entries in archives are rejected before restore
+mkdir -p "$TMP_DIR/evil_stage" "$TMP_DIR/evil_out"
+echo "evil" > "$TMP_DIR/evil_stage/pwn.txt"
+tar -czf "$TMP_DIR/evil.tar.gz" --transform 's,^,../,' -C "$TMP_DIR/evil_stage" pwn.txt 2>/dev/null || true
+if tar -tzf "$TMP_DIR/evil.tar.gz" 2>/dev/null | grep -q '\.\.'; then
+  if ! "$ROOT_DIR/backup.sh" --restore "$TMP_DIR/evil.tar.gz" --to "$TMP_DIR/evil_out" 2>/dev/null && [[ ! -e "$TMP_DIR/pwn.txt" ]]; then
+    pass "Path traversal entry rejected during --restore"
+  else
+    fail "Path traversal archive was not blocked!"
+  fi
+else
+  pass "tar --transform unsupported here; skipping traversal archive test"
+fi
+
+# Test 26: Encrypted backup, verify, wrong passphrase rejection, and encrypted restore
+if command -v openssl >/dev/null 2>&1; then
+  mkdir -p "$TMP_DIR/enc_dest" "$TMP_DIR/enc_restore"
+  printf 'super-secret-passphrase\n' > "$TMP_DIR/pass.txt"
+  printf 'wrong-passphrase\n' > "$TMP_DIR/wrong_pass.txt"
+  chmod 600 "$TMP_DIR/pass.txt" "$TMP_DIR/wrong_pass.txt"
+
+  if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/ver_src" -d "$TMP_DIR/enc_dest" -f tar.gz --encrypt --passphrase-file "$TMP_DIR/pass.txt" --non-interactive >/dev/null; then
+    enc_arc="$(find "$TMP_DIR/enc_dest" -maxdepth 1 -name 'backup_*.tar.gz.enc' | head -n 1)"
+    plain_left="$(find "$TMP_DIR/enc_dest" -maxdepth 1 -name 'backup_*.tar.gz' | head -n 1 || true)"
+    if [[ -n "$enc_arc" && -z "$plain_left" && -f "${enc_arc}.sha256" ]]; then
+      pass "Encrypted backup produced .enc + .sha256 and removed plaintext archive"
+    else
+      fail "Encrypted backup artifacts unexpected (enc='$enc_arc', plain='$plain_left')"
+    fi
+
+    if "$ROOT_DIR/backup.sh" --verify "$enc_arc" --passphrase-file "$TMP_DIR/pass.txt" >/dev/null &&
+      ! "$ROOT_DIR/backup.sh" --verify "$enc_arc" --passphrase-file "$TMP_DIR/wrong_pass.txt" 2>/dev/null; then
+      pass "Encrypted --verify accepts valid passphrase and rejects wrong passphrase"
+    else
+      fail "Encrypted --verify passphrase check failed"
+    fi
+
+    if "$ROOT_DIR/backup.sh" --restore "$enc_arc" --to "$TMP_DIR/enc_restore" --passphrase-file "$TMP_DIR/pass.txt" >/dev/null &&
+      cmp -s "$TMP_DIR/ver_src/payload.txt" "$TMP_DIR/enc_restore/ver_src/payload.txt"; then
+      pass "Encrypted --restore round-trip succeeded"
+    else
+      fail "Encrypted --restore failed"
+    fi
+  else
+    fail "Encrypted backup command failed"
+  fi
+else
+  pass "openssl not installed; skipping encryption test"
+fi
+
 echo "Summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

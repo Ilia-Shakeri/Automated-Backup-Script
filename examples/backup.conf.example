@@ -28,3 +28,8 @@ EXCLUDE=node_modules
 # Logging rotation settings (bytes)
 MAX_LOG_BYTES=5242880
 LOG_ROTATE_COUNT=3
+
+# Integrity verification and optional OpenSSL AES-256 encryption
+VERIFY=true
+ENCRYPT=false
+# PASSPHRASE_FILE=/home/user/.backup_passphrase

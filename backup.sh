@@ -23,6 +23,12 @@ AUTO_YES=0
 VERBOSE=0
 QUIET=0
 SKIP_SPACE_CHECK=0
+VERIFY=1
+VERIFY_TARGET=""
+RESTORE_TARGET=""
+RESTORE_DIR=""
+ENCRYPT=0
+PASSPHRASE_FILE=""
 
 LOG_FILE=""
 MAX_LOG_BYTES="${BACKUP_MAX_LOG_BYTES:-5242880}"
@@ -53,6 +59,12 @@ Options:
   -e, --exclude <pattern>      Exclude pattern passed to archiver (repeatable)
       --exclude-from <file>    Read exclude patterns from file
   -c, --config <file>          Load settings from a key=value config file
+      --verify <archive>       Verify an existing backup archive and its SHA-256 checksum
+      --restore <archive>      Restore an archive into --to directory
+      --to <dir>               Target directory for --restore (default: current directory)
+      --no-verify              Skip automatic post-backup integrity verification
+      --encrypt                Encrypt backup archive with AES-256-CBC (OpenSSL PBKDF2)
+      --passphrase-file <file> Passphrase file for --encrypt / encrypted --verify or --restore
       --skip-space-check       Bypass pre-flight destination free space check
   -n, --dry-run                Preview actions without writing archives or deleting files
   -y, --yes                    Skip confirmation prompt
@@ -331,6 +343,21 @@ load_config_file() {
           return 1
         fi
         ;;
+      VERIFY)
+        if ! VERIFY="$(parse_bool "$val")"; then
+          log_error "Invalid boolean VERIFY '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      ENCRYPT)
+        if ! ENCRYPT="$(parse_bool "$val")"; then
+          log_error "Invalid boolean ENCRYPT '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      PASSPHRASE_FILE)
+        PASSPHRASE_FILE="$val"
+        ;;
       *)
         log_error "Unknown config key '$key' at $file:$line_no"
         return 1
@@ -507,6 +534,50 @@ parse_cli_args() {
         ;;
       --skip-space-check)
         SKIP_SPACE_CHECK=1
+        shift
+        ;;
+      --no-verify)
+        VERIFY=0
+        shift
+        ;;
+      --verify)
+        require_arg_value "$1" "$#"
+        VERIFY_TARGET="$2"
+        shift 2
+        ;;
+      --verify=*)
+        VERIFY_TARGET="${1#--verify=}"
+        shift
+        ;;
+      --restore)
+        require_arg_value "$1" "$#"
+        RESTORE_TARGET="$2"
+        shift 2
+        ;;
+      --restore=*)
+        RESTORE_TARGET="${1#--restore=}"
+        shift
+        ;;
+      --to)
+        require_arg_value "$1" "$#"
+        RESTORE_DIR="$2"
+        shift 2
+        ;;
+      --to=*)
+        RESTORE_DIR="${1#--to=}"
+        shift
+        ;;
+      --encrypt)
+        ENCRYPT=1
+        shift
+        ;;
+      --passphrase-file)
+        require_arg_value "$1" "$#"
+        PASSPHRASE_FILE="$2"
+        shift 2
+        ;;
+      --passphrase-file=*)
+        PASSPHRASE_FILE="${1#--passphrase-file=}"
         shift
         ;;
       -n|--dry-run)
@@ -702,6 +773,10 @@ check_dependencies() {
     zip) required_cmds+=("zip") ;;
     tar) ;;
   esac
+
+  if (( ENCRYPT == 1 )); then
+    required_cmds+=("openssl")
+  fi
 
   local cmd
   for cmd in "${required_cmds[@]}"; do
@@ -1029,10 +1104,268 @@ archive_extension_for() {
   esac
 }
 
+infer_archive_format() {
+  local file="$1"
+  local name="${file%.enc}"
+  case "${name,,}" in
+    *.tar.gz|*.tgz) printf 'tar.gz' ;;
+    *.tar.xz) printf 'tar.xz' ;;
+    *.tar.zst) printf 'tar.zst' ;;
+    *.tar) printf 'tar' ;;
+    *.zip) printf 'zip' ;;
+    *) return 1 ;;
+  esac
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print $NF}'
+  else
+    log_error "No SHA-256 tool found (sha256sum, shasum, or openssl required)."
+    return 1
+  fi
+}
+
+write_checksum_file() {
+  local archive="$1"
+  local sum_file="${archive}.sha256"
+  local digest
+  digest="$(compute_sha256 "$archive")"
+  (
+    umask 027
+    printf '%s  %s\n' "$digest" "$(basename "$archive")" > "$sum_file"
+  )
+  chmod 640 "$sum_file"
+  log_info "Generated SHA-256 checksum: $sum_file"
+}
+
+verify_checksum_file() {
+  local archive="$1"
+  local sum_file="${archive}.sha256"
+  if [[ ! -f "$sum_file" || ! -r "$sum_file" ]]; then
+    log_error "Checksum file not found: $sum_file"
+    return 1
+  fi
+  local expected actual
+  expected="$(awk 'NR==1 {print $1}' "$sum_file")"
+  actual="$(compute_sha256 "$archive")"
+  if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+    log_error "Checksum mismatch for '$archive': expected '$expected', got '$actual'"
+    return 1
+  fi
+  log_debug "SHA-256 checksum verified: $archive"
+  return 0
+}
+
+read_passphrase_value() {
+  if [[ -n "${PASSPHRASE_FILE:-}" ]]; then
+    if [[ ! -f "$PASSPHRASE_FILE" || ! -r "$PASSPHRASE_FILE" || ! -s "$PASSPHRASE_FILE" ]]; then
+      log_error "Passphrase file missing, unreadable, or empty: $PASSPHRASE_FILE"
+      return 1
+    fi
+    local pass_val
+    IFS= read -r pass_val < "$PASSPHRASE_FILE" || true
+    pass_val="${pass_val%$'\r'}"
+    if [[ -z "$pass_val" ]]; then
+      log_error "Passphrase file contains an empty first line: $PASSPHRASE_FILE"
+      return 1
+    fi
+    printf '%s' "$pass_val"
+    return 0
+  fi
+  if [[ -n "${BACKUP_PASSPHRASE:-}" ]]; then
+    printf '%s' "$BACKUP_PASSPHRASE"
+    return 0
+  fi
+  log_error "Encryption/decryption requires --passphrase-file or BACKUP_PASSPHRASE."
+  return 1
+}
+
+encrypt_file() {
+  local src_file="$1"
+  local dest_enc="$2"
+  local pass_val
+  pass_val="$(read_passphrase_value)"
+
+  local tmp_enc="${dest_enc}.tmp.$$"
+  TEMP_ARCHIVE="$tmp_enc"
+  if _BACKUP_OPENSSL_PASS="$pass_val" openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -in "$src_file" -out "$tmp_enc" -pass env:_BACKUP_OPENSSL_PASS; then
+    chmod 600 "$tmp_enc"
+    mv -f "$tmp_enc" "$dest_enc"
+    TEMP_ARCHIVE=""
+    return 0
+  else
+    rm -f -- "$tmp_enc"
+    TEMP_ARCHIVE=""
+    log_error "Failed to encrypt archive '$src_file'."
+    return 1
+  fi
+}
+
+decrypt_file() {
+  local enc_file="$1"
+  local out_file="$2"
+  local pass_val
+  pass_val="$(read_passphrase_value)"
+
+  if _BACKUP_OPENSSL_PASS="$pass_val" openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -in "$enc_file" -out "$out_file" -pass env:_BACKUP_OPENSSL_PASS 2>/dev/null; then
+    return 0
+  else
+    log_error "Failed to decrypt archive '$enc_file' (wrong passphrase or corrupt data)."
+    return 1
+  fi
+}
+
+list_archive_entries() {
+  local archive="$1"
+  local fmt="$2"
+  case "$fmt" in
+    tar.gz) tar -tzf "$archive" ;;
+    tar.xz) tar -tJf "$archive" ;;
+    tar.zst) tar --zstd -tf "$archive" ;;
+    tar) tar -tf "$archive" ;;
+    zip) unzip -Z1 "$archive" ;;
+    *) return 1 ;;
+  esac
+}
+
+check_archive_path_safety() {
+  local archive="$1"
+  local fmt="$2"
+  local entry=""
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    if [[ "$entry" == /* ]] || [[ "$entry" =~ (^|/)\.\.(/|$) ]]; then
+      log_error "Unsafe path traversal entry detected in archive: $entry"
+      return 1
+    fi
+  done < <(list_archive_entries "$archive" "$fmt")
+  return 0
+}
+
+verify_archive_integrity() {
+  local archive="$1"
+  if [[ ! -f "$archive" || ! -r "$archive" ]]; then
+    log_error "Archive not found or unreadable: $archive"
+    return 1
+  fi
+
+  if [[ -f "${archive}.sha256" ]]; then
+    verify_checksum_file "$archive"
+  fi
+
+  local fmt
+  if ! fmt="$(infer_archive_format "$archive")"; then
+    log_error "Cannot determine archive format from filename: $archive"
+    return 1
+  fi
+
+  local work_archive="$archive"
+  local dec_tmp=""
+  if [[ "$archive" == *.enc ]]; then
+    dec_tmp="$(mktemp)"
+    register_temp_file "$dec_tmp"
+    decrypt_file "$archive" "$dec_tmp"
+    work_archive="$dec_tmp"
+  fi
+
+  local ok=0
+  case "$fmt" in
+    tar.gz) tar -tzf "$work_archive" >/dev/null 2>&1 || ok=$? ;;
+    tar.xz) tar -tJf "$work_archive" >/dev/null 2>&1 || ok=$? ;;
+    tar.zst) tar --zstd -tf "$work_archive" >/dev/null 2>&1 || ok=$? ;;
+    tar) tar -tf "$work_archive" >/dev/null 2>&1 || ok=$? ;;
+    zip) unzip -t "$work_archive" >/dev/null 2>&1 || ok=$? ;;
+  esac
+
+  if [[ -n "$dec_tmp" && -e "$dec_tmp" ]]; then
+    rm -f -- "$dec_tmp"
+  fi
+
+  if (( ok != 0 )); then
+    log_error "Archive integrity check failed for '$archive'."
+    return 1
+  fi
+
+  log_info "Archive integrity verified: $archive"
+  return 0
+}
+
+restore_archive() {
+  local archive="$1"
+  local dest_dir="$2"
+
+  verify_archive_integrity "$archive"
+
+  local fmt
+  fmt="$(infer_archive_format "$archive")"
+
+  local work_archive="$archive"
+  local dec_tmp=""
+  if [[ "$archive" == *.enc ]]; then
+    dec_tmp="$(mktemp)"
+    register_temp_file "$dec_tmp"
+    decrypt_file "$archive" "$dec_tmp"
+    work_archive="$dec_tmp"
+  fi
+
+  check_archive_path_safety "$work_archive" "$fmt"
+
+  if (( DRY_RUN == 1 )); then
+    log_info "[DRY-RUN] Would restore '$archive' ($fmt) into '$dest_dir':"
+    list_archive_entries "$work_archive" "$fmt"
+    [[ -n "$dec_tmp" && -e "$dec_tmp" ]] && rm -f -- "$dec_tmp"
+    return 0
+  fi
+
+  validate_dest_dir "$dest_dir"
+  mkdir -p "$dest_dir"
+
+  local status=0
+  case "$fmt" in
+    tar.gz) tar -xzf "$work_archive" -C "$dest_dir" || status=$? ;;
+    tar.xz) tar -xJf "$work_archive" -C "$dest_dir" || status=$? ;;
+    tar.zst) tar --zstd -xf "$work_archive" -C "$dest_dir" || status=$? ;;
+    tar) tar -xf "$work_archive" -C "$dest_dir" || status=$? ;;
+    zip) unzip -o -q "$work_archive" -d "$dest_dir" || status=$? ;;
+  esac
+
+  [[ -n "$dec_tmp" && -e "$dec_tmp" ]] && rm -f -- "$dec_tmp"
+
+  if (( status != 0 )); then
+    log_error "Failed to extract '$archive' into '$dest_dir'."
+    return 1
+  fi
+
+  log_info "Archive restored successfully to: $dest_dir"
+  return 0
+}
+
 main() {
   trap cleanup EXIT INT TERM
 
   parse_cli_args "$@"
+
+  if [[ -n "$VERIFY_TARGET" && -n "$RESTORE_TARGET" ]]; then
+    log_error "Cannot specify both --verify and --restore in the same invocation."
+    exit 1
+  fi
+
+  if [[ -n "$VERIFY_TARGET" ]]; then
+    verify_archive_integrity "$(canonicalize_path "$VERIFY_TARGET")"
+    return 0
+  fi
+
+  if [[ -n "$RESTORE_TARGET" ]]; then
+    local target_dir="${RESTORE_DIR:-.}"
+    restore_archive "$(canonicalize_path "$RESTORE_TARGET")" "$(canonicalize_path "$target_dir")"
+    return 0
+  fi
 
   local is_tty=0
   if [[ -t 0 || "${BACKUP_FORCE_WIZARD:-0}" == "1" ]]; then
@@ -1107,10 +1440,14 @@ main() {
   local ext
   ext="$(archive_extension_for "$FORMAT")"
   local backup_file="$BACKUP_DIR/backup_${timestamp}.${ext}"
+  local final_file="$backup_file"
+  (( ENCRYPT == 1 )) && final_file="${backup_file}.enc"
 
   if (( DRY_RUN == 1 )); then
-    log_info "[DRY-RUN] Would create backup archive: $backup_file"
+    log_info "[DRY-RUN] Would create backup archive: $final_file"
     log_info "[DRY-RUN] Would back up sources: ${SOURCES[*]}"
+    (( VERIFY == 1 )) && log_info "[DRY-RUN] Would verify archive integrity and generate SHA-256 checksum"
+    (( ENCRYPT == 1 )) && log_info "[DRY-RUN] Would encrypt archive with OpenSSL AES-256-CBC"
     if (( SCHEDULE == 1 )); then
       log_info "[DRY-RUN] Would configure cron interval: ${BACKUP_INTERVAL:-24} hour(s)"
     fi
@@ -1118,6 +1455,10 @@ main() {
       log_info "[DRY-RUN] Would prune backups older than $RETENTION_DAYS day(s) (keeping min $KEEP_MIN)"
     fi
     return 0
+  fi
+
+  if (( ENCRYPT == 1 )); then
+    read_passphrase_value >/dev/null
   fi
 
   mkdir -p "$BACKUP_DIR"
@@ -1130,6 +1471,19 @@ main() {
   log_info "Format: $FORMAT"
 
   if run_archive "$FORMAT" "$backup_file" "${SOURCES[@]}"; then
+    if (( ENCRYPT == 1 )); then
+      register_temp_file "$backup_file"
+    fi
+    if (( VERIFY == 1 )); then
+      verify_archive_integrity "$backup_file"
+    fi
+    if (( ENCRYPT == 1 )); then
+      encrypt_file "$backup_file" "$final_file"
+      rm -f -- "$backup_file"
+      backup_file="$final_file"
+      log_info "Archive encrypted: $backup_file"
+    fi
+    write_checksum_file "$backup_file"
     local backup_size
     backup_size="$(du -sh "$backup_file" | awk '{print $1}')"
     log_info "Backup completed successfully: $backup_file"
