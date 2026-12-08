@@ -1,32 +1,46 @@
 # Automated Backup Script
 
-A defensive, production-oriented Bash script for automating directory and file backups with strict error handling, secure logging, atomic archiving, scheduling, and retention management.
+A defensive, production-oriented Bash CLI and automation script for creating, scheduling, and managing directory and file backups.
 
 ## Features
+- **Dual-Mode Operation**: Run with CLI flags (`--non-interactive`), a `key=value` config file (`--config`), or the interactive setup wizard.
 - **Defensive Execution**: Runs with `set -Eeuo pipefail`, `EXIT`/`INT`/`TERM` cleanup traps, and pre-run dependency checks.
-- **Flexible Backup Options**: Supports `tar` (`.tar.gz`) and `zip` archive formats with atomic temp-file writes.
+- **Flexible Backup Formats**: Supports `tar.gz`, `tar`, `tar.xz`, `tar.zst`, and `zip` with atomic temp-file writes.
+- **Dry-Run Mode**: Preview backup actions safely with `-n` / `--dry-run`.
 - **Secure Logging & Rotation**: ISO-8601 structured logs with `0640` permissions, symlink protection, and automatic size-based rotation.
-- **Automated Scheduling**: Schedules recurring backups via `cron` (with validated `1–24` hour intervals).
-- **Retention Cleanup**: Cleans up backups older than 7 days.
-- **Interactive Setup**: Guides users through source, destination, format, and interval selection.
+- **Automated Scheduling**: Optional cron job setup with `-i` / `--schedule`.
+- **Retention Cleanup**: Cleans up backups older than `--retention-days` (default: 7 days).
 
 ## Prerequisites
-- **Linux/Unix Bash Environment** (`bash`, `tar`, `gzip`, `du`, `df`, `awk`, `find`, `wc`, `tail`).
-- **Optional Tools**: `zip` (for zip backups), `cron` (for automated scheduling), `shellcheck` (for static linting).
+- **Linux/Unix Bash Environment** (`bash`, `tar`, `du`, `df`, `awk`, `find`, `wc`, `tail`).
+- **Compression Tools**: `gzip` (for `tar.gz`), `xz` (for `tar.xz`), `zstd` (for `tar.zst`), `zip` (for `zip`).
+- **Optional Tools**: `cron` (for automated scheduling), `shellcheck` (for static linting).
 - **Root Access**: Only required when backing up protected system directories (`/etc`, `/var`, `/root`, etc.).
 
 ## Installation & Usage
-1. Clone this repository and enter the directory:
+1. Clone this repository and make `backup.sh` executable:
    ```bash
    git clone https://github.com/Ilia-Shakeri/Automated-Backup-Script.git
    cd Automated-Backup-Script
    chmod +x backup.sh
+   ```
+2. Run interactively or with CLI flags:
+   ```bash
+   # Interactive setup wizard
    ./backup.sh
+
+   # Non-interactive backup
+   ./backup.sh -s ~/Documents -d ~/backup -f tar.gz -y
+
+   # Dry-run from config file
+   ./backup.sh -c examples/backup.conf.example -y --dry-run
    ```
    > **Note:** `Automated Backup Script.sh` is kept as a deprecated compatibility wrapper that forwards to `backup.sh`.
 
+See `backup.sh --help` and [examples/backup.conf.example](examples/backup.conf.example) for all options.
+
 ## Testing
-Run the test suite on Linux/WSL:
+Run the test suite on Linux/WSL/Git Bash:
 ```bash
 bash tests/run_tests.sh
 ```

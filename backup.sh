@@ -2,9 +2,26 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
+[[ -n "${SCRIPT_VERSION:-}" ]] || readonly SCRIPT_VERSION="2.0.0"
 SECONDS=0
 
-# Runtime defaults (overridable in later steps via CLI/config)
+# Runtime defaults
+declare -a SOURCES=()
+declare -a EXCLUDES=()
+BACKUP_DIR=""
+FORMAT="tar.gz"
+BACKUP_INTERVAL=""
+SCHEDULE=0
+RETENTION_DAYS=7
+KEEP_MIN=3
+EXCLUDE_FILE=""
+CONFIG_FILE=""
+DRY_RUN=0
+NON_INTERACTIVE=0
+AUTO_YES=0
+VERBOSE=0
+QUIET=0
+
 LOG_FILE=""
 MAX_LOG_BYTES="${BACKUP_MAX_LOG_BYTES:-5242880}"
 LOG_ROTATE_COUNT="${BACKUP_LOG_ROTATE_COUNT:-3}"
@@ -13,6 +30,38 @@ declare -a TEMP_FILES=()
 
 # System directories that typically require elevated privileges to read completely
 SYSTEM_PATHS=("/etc" "/var" "/root" "/usr" "/boot" "/bin" "/sbin")
+
+usage() {
+  cat <<'EOF'
+Usage: backup.sh [OPTIONS]
+
+Automated Backup Script - Create, schedule, and manage compressed backups.
+
+Options:
+  -s, --source <path>          Source file or directory to back up (repeatable)
+  -d, --dest <dir>             Backup destination directory (default: ~/backup)
+  -f, --format <fmt>           Archive format: tar.gz, tar, tar.xz, tar.zst, zip (default: tar.gz)
+  -i, --interval <hours>       Backup interval in hours (1-24)
+      --schedule               Install/update cron schedule using --interval (default: 24h)
+  -r, --retention-days <days>  Delete backups older than N days, 0 to disable (default: 7)
+      --keep-min <count>       Minimum recent backups to retain (default: 3)
+  -e, --exclude <pattern>      Exclude pattern passed to archiver (repeatable)
+      --exclude-from <file>    Read exclude patterns from file
+  -c, --config <file>          Load settings from a key=value config file
+  -n, --dry-run                Preview actions without writing archives or deleting files
+  -y, --yes                    Skip confirmation prompt
+      --non-interactive        Fail instead of prompting for missing inputs
+  -v, --verbose                Enable debug logging
+  -q, --quiet                  Suppress informational stdout messages
+  -h, --help                   Show this help message and exit
+      --version                Show version information and exit
+
+Examples:
+  backup.sh                                          # Interactive setup wizard
+  backup.sh -s ~/docs -d ~/backups -f tar.gz -y      # Non-interactive single backup
+  backup.sh -c examples/backup.conf.example -y -n    # Dry-run using config file
+EOF
+}
 
 timestamp_iso() {
   date +"%Y-%m-%dT%H:%M:%S%z"
@@ -26,8 +75,14 @@ write_log_line() {
 
   if [[ "$level" == "ERROR" || "$level" == "WARN" ]]; then
     printf '%s\n' "$line" >&2
+  elif [[ "$level" == "DEBUG" ]]; then
+    if (( VERBOSE == 1 && QUIET == 0 )); then
+      printf '%s\n' "$line"
+    fi
   else
-    printf '%s\n' "$line"
+    if (( QUIET == 0 )); then
+      printf '%s\n' "$line"
+    fi
   fi
 
   if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
@@ -35,16 +90,386 @@ write_log_line() {
   fi
 }
 
-log_info() {
-  write_log_line "INFO" "$1"
+log_debug() { write_log_line "DEBUG" "$1"; }
+log_info()  { write_log_line "INFO" "$1"; }
+log_warn()  { write_log_line "WARN" "$1"; }
+log_error() { write_log_line "ERROR" "$1"; }
+
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
 }
 
-log_warn() {
-  write_log_line "WARN" "$1"
+strip_matching_quotes() {
+  local s="$1"
+  if [[ ${#s} -ge 2 ]]; then
+    if [[ ( "${s:0:1}" == '"' && "${s: -1}" == '"' ) || ( "${s:0:1}" == "'" && "${s: -1}" == "'" ) ]]; then
+      s="${s:1:${#s}-2}"
+    fi
+  fi
+  printf '%s' "$s"
 }
 
-log_error() {
-  write_log_line "ERROR" "$1"
+parse_bool() {
+  local val="${1,,}"
+  case "$val" in
+    1|true|yes|on) printf '1' ;;
+    0|false|no|off) printf '0' ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_format() {
+  local fmt="${1,,}"
+  case "$fmt" in
+    tar|tar.gz|tgz|tar.xz|tar.zst|zip)
+      if [[ "$fmt" == "tgz" ]]; then
+        printf 'tar.gz'
+      else
+        printf '%s' "$fmt"
+      fi
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+load_config_file() {
+  local file="$1"
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    log_error "Config file not found or unreadable: $file"
+    return 1
+  fi
+  if [[ -L "$file" ]]; then
+    log_warn "Loading symlinked config file: $file"
+  fi
+
+  local line_no=0
+  local raw_line=""
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line_no=$((line_no + 1))
+    local line
+    line="$(trim_ws "${raw_line%$'\r'}")"
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+
+    if [[ "$line" != *"="* ]]; then
+      log_error "Invalid config syntax at $file:$line_no (expected KEY=VALUE)"
+      return 1
+    fi
+
+    local key="${line%%=*}"
+    local val="${line#*=}"
+    key="$(trim_ws "$key")"
+    val="$(strip_matching_quotes "$(trim_ws "$val")")"
+
+    case "$key" in
+      SOURCE)
+        if [[ -n "$val" ]]; then
+          SOURCES+=("$val")
+        fi
+        ;;
+      BACKUP_DIR)
+        BACKUP_DIR="$val"
+        ;;
+      FORMAT)
+        if ! FORMAT="$(validate_format "$val")"; then
+          log_error "Invalid FORMAT '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      BACKUP_INTERVAL)
+        if [[ -n "$val" ]]; then
+          if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > 24 )); then
+            log_error "Invalid BACKUP_INTERVAL '$val' in $file:$line_no (expected 1-24)"
+            return 1
+          fi
+          BACKUP_INTERVAL="$val"
+        fi
+        ;;
+      SCHEDULE)
+        if ! SCHEDULE="$(parse_bool "$val")"; then
+          log_error "Invalid boolean SCHEDULE '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      RETENTION_DAYS)
+        if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid RETENTION_DAYS '$val' in $file:$line_no"
+          return 1
+        fi
+        RETENTION_DAYS="$val"
+        ;;
+      KEEP_MIN)
+        if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid KEEP_MIN '$val' in $file:$line_no"
+          return 1
+        fi
+        KEEP_MIN="$val"
+        ;;
+      EXCLUDE)
+        [[ -n "$val" ]] && EXCLUDES+=("$val")
+        ;;
+      EXCLUDE_FILE)
+        EXCLUDE_FILE="$val"
+        ;;
+      MAX_LOG_BYTES)
+        if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid MAX_LOG_BYTES '$val' in $file:$line_no"
+          return 1
+        fi
+        MAX_LOG_BYTES="$val"
+        ;;
+      LOG_ROTATE_COUNT)
+        if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid LOG_ROTATE_COUNT '$val' in $file:$line_no"
+          return 1
+        fi
+        LOG_ROTATE_COUNT="$val"
+        ;;
+      DRY_RUN)
+        if ! DRY_RUN="$(parse_bool "$val")"; then
+          log_error "Invalid boolean DRY_RUN '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      VERBOSE)
+        if ! VERBOSE="$(parse_bool "$val")"; then
+          log_error "Invalid boolean VERBOSE '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      QUIET)
+        if ! QUIET="$(parse_bool "$val")"; then
+          log_error "Invalid boolean QUIET '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
+      *)
+        log_error "Unknown config key '$key' at $file:$line_no"
+        return 1
+        ;;
+    esac
+  done < "$file"
+  return 0
+}
+
+require_arg_value() {
+  local opt="$1"
+  local argc="$2"
+  if (( argc < 2 )); then
+    log_error "Option '$opt' requires a value."
+    return 1
+  fi
+}
+
+parse_cli_args() {
+  # First pass: locate --config/-c so CLI flags always override config settings
+  local -a args=("$@")
+  local i=0
+  while (( i < ${#args[@]} )); do
+    case "${args[$i]}" in
+      -c|--config)
+        if (( i + 1 >= ${#args[@]} )); then
+          log_error "Option '${args[$i]}' requires a file path."
+          return 1
+        fi
+        CONFIG_FILE="${args[$((i + 1))]}"
+        i=$((i + 2))
+        ;;
+      --config=*)
+        CONFIG_FILE="${args[$i]#--config=}"
+        i=$((i + 1))
+        ;;
+      *)
+        i=$((i + 1))
+        ;;
+    esac
+  done
+
+  if [[ -n "$CONFIG_FILE" ]]; then
+    load_config_file "$CONFIG_FILE"
+  fi
+
+  local cli_sources_reset=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -s|--source)
+        require_arg_value "$1" "$#"
+        if (( cli_sources_reset == 0 )); then
+          SOURCES=()
+          cli_sources_reset=1
+        fi
+        SOURCES+=("$2")
+        shift 2
+        ;;
+      --source=*)
+        if (( cli_sources_reset == 0 )); then
+          SOURCES=()
+          cli_sources_reset=1
+        fi
+        SOURCES+=("${1#--source=}")
+        shift
+        ;;
+      -d|--dest)
+        require_arg_value "$1" "$#"
+        BACKUP_DIR="$2"
+        shift 2
+        ;;
+      --dest=*)
+        BACKUP_DIR="${1#--dest=}"
+        shift
+        ;;
+      -f|--format)
+        require_arg_value "$1" "$#"
+        if ! FORMAT="$(validate_format "$2")"; then
+          log_error "Invalid format '$2'. Supported: tar.gz, tar, tar.xz, tar.zst, zip"
+          return 1
+        fi
+        shift 2
+        ;;
+      --format=*)
+        local fmt_val="${1#--format=}"
+        if ! FORMAT="$(validate_format "$fmt_val")"; then
+          log_error "Invalid format '$fmt_val'. Supported: tar.gz, tar, tar.xz, tar.zst, zip"
+          return 1
+        fi
+        shift
+        ;;
+      -i|--interval)
+        require_arg_value "$1" "$#"
+        if [[ ! "$2" =~ ^[0-9]+$ ]] || (( $2 < 1 || $2 > 24 )); then
+          log_error "Invalid interval '$2'. Must be an integer between 1 and 24."
+          return 1
+        fi
+        BACKUP_INTERVAL="$2"
+        shift 2
+        ;;
+      --interval=*)
+        local int_val="${1#--interval=}"
+        if [[ ! "$int_val" =~ ^[0-9]+$ ]] || (( int_val < 1 || int_val > 24 )); then
+          log_error "Invalid interval '$int_val'. Must be an integer between 1 and 24."
+          return 1
+        fi
+        BACKUP_INTERVAL="$int_val"
+        shift
+        ;;
+      --schedule)
+        SCHEDULE=1
+        shift
+        ;;
+      -r|--retention-days)
+        require_arg_value "$1" "$#"
+        if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid retention days '$2'. Must be a non-negative integer."
+          return 1
+        fi
+        RETENTION_DAYS="$2"
+        shift 2
+        ;;
+      --retention-days=*)
+        local ret_val="${1#--retention-days=}"
+        if [[ ! "$ret_val" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid retention days '$ret_val'. Must be a non-negative integer."
+          return 1
+        fi
+        RETENTION_DAYS="$ret_val"
+        shift
+        ;;
+      --keep-min)
+        require_arg_value "$1" "$#"
+        if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid --keep-min '$2'. Must be a non-negative integer."
+          return 1
+        fi
+        KEEP_MIN="$2"
+        shift 2
+        ;;
+      --keep-min=*)
+        local km_val="${1#--keep-min=}"
+        if [[ ! "$km_val" =~ ^[0-9]+$ ]]; then
+          log_error "Invalid --keep-min '$km_val'. Must be a non-negative integer."
+          return 1
+        fi
+        KEEP_MIN="$km_val"
+        shift
+        ;;
+      -e|--exclude)
+        require_arg_value "$1" "$#"
+        EXCLUDES+=("$2")
+        shift 2
+        ;;
+      --exclude=*)
+        EXCLUDES+=("${1#--exclude=}")
+        shift
+        ;;
+      --exclude-from)
+        require_arg_value "$1" "$#"
+        EXCLUDE_FILE="$2"
+        shift 2
+        ;;
+      --exclude-from=*)
+        EXCLUDE_FILE="${1#--exclude-from=}"
+        shift
+        ;;
+      -c|--config)
+        require_arg_value "$1" "$#"
+        shift 2
+        ;;
+      --config=*)
+        shift
+        ;;
+      -n|--dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      -y|--yes)
+        AUTO_YES=1
+        shift
+        ;;
+      --non-interactive)
+        NON_INTERACTIVE=1
+        AUTO_YES=1
+        shift
+        ;;
+      -v|--verbose)
+        VERBOSE=1
+        shift
+        ;;
+      -q|--quiet)
+        QUIET=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf 'backup.sh %s\n' "$SCRIPT_VERSION"
+        exit 0
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          SOURCES+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        log_error "Unknown option: $1 (try --help)"
+        return 1
+        ;;
+      *)
+        SOURCES+=("$1")
+        shift
+        ;;
+    esac
+  done
+  return 0
 }
 
 rotate_log_if_needed() {
@@ -113,7 +538,6 @@ cleanup() {
   done
 
   if (( exit_code != 0 )); then
-    # Use direct stderr + log write to avoid masking errors inside trap
     local msg="[$(timestamp_iso)] [ERROR] Backup script aborted with exit code $exit_code"
     printf '%s\n' "$msg" >&2
     if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
@@ -125,13 +549,17 @@ cleanup() {
 }
 
 check_dependencies() {
-  local format="${1:-tar}"
-  local -a required_cmds=("tar" "gzip" "du" "df" "awk" "find" "date" "wc" "tail")
+  local format="${1:-tar.gz}"
+  local -a required_cmds=("tar" "du" "df" "awk" "find" "date" "wc" "tail")
   local -a missing=()
 
-  if [[ "$format" == "zip" ]]; then
-    required_cmds+=("zip")
-  fi
+  case "$format" in
+    tar.gz) required_cmds+=("gzip") ;;
+    tar.xz) required_cmds+=("xz") ;;
+    tar.zst) required_cmds+=("zstd") ;;
+    zip) required_cmds+=("zip") ;;
+    tar) ;;
+  esac
 
   local cmd
   for cmd in "${required_cmds[@]}"; do
@@ -141,7 +569,7 @@ check_dependencies() {
   done
 
   if (( ${#missing[@]} > 0 )); then
-    log_error "Missing required dependencies: ${missing[*]}"
+    log_error "Missing required dependencies for format '$format': ${missing[*]}"
     return 1
   fi
   return 0
@@ -161,6 +589,73 @@ check_system_paths() {
   return 0
 }
 
+prompt_interactive_wizard() {
+  echo "Welcome To Automated Backup Script (v$SCRIPT_VERSION)"
+
+  if (( ${#SOURCES[@]} == 0 )); then
+    local default_src="$HOME"
+    local src_input=""
+    while true; do
+      read -r -p "Enter the directory/file to backup (Enter for $default_src): " src_input
+      src_input="${src_input:-$default_src}"
+      if [[ -z "$src_input" ]]; then
+        log_error "Input cannot be empty. Please enter a valid path."
+      elif [[ ! -e "$src_input" ]]; then
+        log_error "The file or directory does not exist: $src_input. Try again."
+      else
+        check_system_paths "$src_input"
+        SOURCES=("$src_input")
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "$BACKUP_DIR" ]]; then
+    local default_backup="$HOME/backup"
+    local dest_input=""
+    while true; do
+      read -r -p "Enter the backup destination (Enter for $default_backup): " dest_input
+      dest_input="${dest_input:-$default_backup}"
+      if [[ -e "$dest_input" && ! -d "$dest_input" ]]; then
+        log_error "The backup destination exists but is not a directory. Try again."
+      else
+        BACKUP_DIR="$dest_input"
+        break
+      fi
+    done
+  fi
+
+  local fmt_input=""
+  while true; do
+    read -r -p "Choose backup format (tar.gz, tar, tar.xz, tar.zst, zip) [Enter for $FORMAT]: " fmt_input
+    fmt_input="${fmt_input:-$FORMAT}"
+    if FORMAT="$(validate_format "$fmt_input")"; then
+      break
+    else
+      log_error "Invalid format '$fmt_input'."
+    fi
+  done
+
+  if [[ -z "$BACKUP_INTERVAL" ]]; then
+    local int_input=""
+    while true; do
+      read -r -p "Schedule interval in hours (1-24, or 'none' to skip cron) [Enter for none]: " int_input
+      int_input="${int_input:-none}"
+      if [[ "${int_input,,}" == "none" ]]; then
+        SCHEDULE=0
+        BACKUP_INTERVAL=""
+        break
+      elif [[ "$int_input" =~ ^[0-9]+$ ]] && (( int_input >= 1 && int_input <= 24 )); then
+        BACKUP_INTERVAL="$int_input"
+        SCHEDULE=1
+        break
+      else
+        log_error "Please enter a number between 1 and 24, or 'none'."
+      fi
+    done
+  fi
+}
+
 run_archive() {
   local format="$1"
   local src_dir="$2"
@@ -170,17 +665,15 @@ run_archive() {
   TEMP_ARCHIVE="$tmp_file"
   local status=0
 
-  if [[ "$format" == "tar" ]]; then
-    if tar -czf "$tmp_file" -C "$(dirname "$src_dir")" "$(basename "$src_dir")" >> "$LOG_FILE" 2>&1; then
-      mv -f "$tmp_file" "$target_file"
-      TEMP_ARCHIVE=""
-      status=0
-    else
-      status=$?
-      rm -f -- "$tmp_file"
-      TEMP_ARCHIVE=""
-    fi
-  elif [[ "$format" == "zip" ]]; then
+  local -a tar_flags=("-cf" "$tmp_file")
+  case "$format" in
+    tar.gz) tar_flags=("-czf" "$tmp_file") ;;
+    tar.xz) tar_flags=("-cJf" "$tmp_file") ;;
+    tar.zst) tar_flags=("--zstd" "-cf" "$tmp_file") ;;
+    tar) tar_flags=("-cf" "$tmp_file") ;;
+  esac
+
+  if [[ "$format" == "zip" ]]; then
     if zip -r "$tmp_file" "$src_dir" >> "$LOG_FILE" 2>&1; then
       mv -f "$tmp_file" "$target_file"
       TEMP_ARCHIVE=""
@@ -191,142 +684,163 @@ run_archive() {
       TEMP_ARCHIVE=""
     fi
   else
-    log_error "Unsupported format: $format"
-    TEMP_ARCHIVE=""
-    return 1
+    if tar "${tar_flags[@]}" -C "$(dirname "$src_dir")" "$(basename "$src_dir")" >> "$LOG_FILE" 2>&1; then
+      mv -f "$tmp_file" "$target_file"
+      TEMP_ARCHIVE=""
+      status=0
+    else
+      status=$?
+      rm -f -- "$tmp_file"
+      TEMP_ARCHIVE=""
+    fi
   fi
 
   return "$status"
 }
 
+archive_extension_for() {
+  case "$1" in
+    tar.gz) printf 'tar.gz' ;;
+    tar.xz) printf 'tar.xz' ;;
+    tar.zst) printf 'tar.zst' ;;
+    tar) printf 'tar' ;;
+    zip) printf 'zip' ;;
+  esac
+}
+
 main() {
   trap cleanup EXIT INT TERM
 
-  echo "Welcome To Automated Backup Script"
+  parse_cli_args "$@"
 
-  local default_src="/home/$(whoami)"
-  local src_dir=""
-  while true; do
-    read -r -p "Enter the directory/file to backup (Enter for $default_src): " src_dir
-    src_dir="${src_dir:-$default_src}"
-
-    if [[ -z "$src_dir" ]]; then
-      log_error "Input cannot be empty. Please enter a valid path."
-    elif [[ ! -e "$src_dir" ]]; then
-      log_error "The file or directory does not exist: $src_dir. Try again."
-    else
-      check_system_paths "$src_dir"
-      break
-    fi
-  done
-
-  local default_backup="$HOME/backup"
-  local backup_dir=""
-  while true; do
-    read -r -p "Enter the backup destination (Enter for $default_backup): " backup_dir
-    backup_dir="${backup_dir:-$default_backup}"
-    if [[ -e "$backup_dir" && ! -d "$backup_dir" ]]; then
-      log_error "The backup destination exists but is not a directory. Try again."
-    elif [[ ! -e "$backup_dir" ]]; then
-      if ! mkdir -p "$backup_dir"; then
-        log_error "Failed to create backup directory: $backup_dir"
-        exit 1
-      fi
-      break
-    else
-      break
-    fi
-  done
-
-  local format=""
-  while true; do
-    read -r -p "Choose backup format (tar or zip) [Enter for tar]: " format
-    format="${format:-tar}"
-    format="${format,,}"
-
-    if [[ "$format" == "tar" || "$format" == "zip" ]]; then
-      break
-    else
-      log_error "Invalid format '$format'! Please enter 'tar' or 'zip'."
-    fi
-  done
-
-  check_dependencies "$format"
-
-  local backup_interval=""
-  while true; do
-    read -r -p "How often should the backup run? (in hours, 1-24, Default: 24): " backup_interval
-    backup_interval="${backup_interval:-24}"
-
-    if [[ "$backup_interval" =~ ^[0-9]+$ ]] && (( backup_interval >= 1 && backup_interval <= 24 )); then
-      break
-    else
-      log_error "Please enter a valid number between 1 and 24."
-    fi
-  done
-
-  echo "======================================================"
-  echo "Backup Source:      $src_dir"
-  echo "Backup Destination: $backup_dir"
-  echo "Backup Format:      $format"
-  echo "Backup Interval:    Every $backup_interval hour(s)"
-  echo "======================================================"
-
-  local confirm=""
-  read -r -p "Proceed with these settings? (y/n): " confirm
-  confirm="${confirm,,}"
-  if [[ "$confirm" != "y" && "$confirm" != "yes" ]]; then
-    log_warn "Backup cancelled by user."
-    exit 0
+  local is_tty=0
+  if [[ -t 0 || "${BACKUP_FORCE_WIZARD:-0}" == "1" ]]; then
+    is_tty=1
   fi
 
-  init_log_file "$backup_dir/backup_log.txt"
-  log_info "----------------------------------------"
-  log_info "Backup started"
-  log_info "Source Directory: $src_dir"
-  log_info "Backup Destination: $backup_dir"
-  log_info "Backup Format: $format"
+  if (( ${#SOURCES[@]} == 0 )) || [[ -z "$BACKUP_DIR" ]]; then
+    if (( NON_INTERACTIVE == 1 )); then
+      if (( ${#SOURCES[@]} == 0 )); then
+        log_error "No backup source specified. Use --source or --config."
+        exit 1
+      fi
+      BACKUP_DIR="${BACKUP_DIR:-$HOME/backup}"
+    elif (( is_tty == 1 )); then
+      prompt_interactive_wizard
+    else
+      if (( ${#SOURCES[@]} == 0 )); then
+        log_error "No backup source specified in non-TTY environment. Use --source or --config."
+        exit 1
+      fi
+      BACKUP_DIR="${BACKUP_DIR:-$HOME/backup}"
+    fi
+  fi
+
+  BACKUP_DIR="${BACKUP_DIR:-$HOME/backup}"
+
+  local src
+  for src in "${SOURCES[@]}"; do
+    if [[ ! -e "$src" ]]; then
+      log_error "Source path does not exist: $src"
+      exit 1
+    fi
+    check_system_paths "$src"
+  done
+
+  if [[ -e "$BACKUP_DIR" && ! -d "$BACKUP_DIR" ]]; then
+    log_error "Backup destination exists and is not a directory: $BACKUP_DIR"
+    exit 1
+  fi
+
+  check_dependencies "$FORMAT"
+
+  if (( QUIET == 0 )); then
+    echo "======================================================"
+    echo "Backup Sources:     ${SOURCES[*]}"
+    echo "Backup Destination: $BACKUP_DIR"
+    echo "Backup Format:      $FORMAT"
+    echo "Retention:          ${RETENTION_DAYS} day(s) (keep min: ${KEEP_MIN})"
+    if (( SCHEDULE == 1 )); then
+      echo "Cron Interval:      Every ${BACKUP_INTERVAL:-24} hour(s)"
+    fi
+    (( DRY_RUN == 1 )) && echo "Mode:               DRY-RUN (no changes will be made)"
+    echo "======================================================"
+  fi
+
+  if (( AUTO_YES == 0 && NON_INTERACTIVE == 0 && is_tty == 1 )); then
+    local confirm=""
+    read -r -p "Proceed with these settings? (y/n): " confirm
+    confirm="${confirm,,}"
+    if [[ "$confirm" != "y" && "$confirm" != "yes" ]]; then
+      log_warn "Backup cancelled by user."
+      exit 0
+    fi
+  fi
 
   local timestamp
   timestamp="$(date +"%Y-%m-%d_%H-%M-%S")"
-  local backup_file=""
-  if [[ "$format" == "tar" ]]; then
-    backup_file="$backup_dir/backup_${timestamp}.tar.gz"
-  else
-    backup_file="$backup_dir/backup_${timestamp}.zip"
+  local ext
+  ext="$(archive_extension_for "$FORMAT")"
+  local backup_file="$BACKUP_DIR/backup_${timestamp}.${ext}"
+
+  if (( DRY_RUN == 1 )); then
+    log_info "[DRY-RUN] Would create backup archive: $backup_file"
+    log_info "[DRY-RUN] Would back up sources: ${SOURCES[*]}"
+    if (( SCHEDULE == 1 )); then
+      log_info "[DRY-RUN] Would configure cron interval: ${BACKUP_INTERVAL:-24} hour(s)"
+    fi
+    if (( RETENTION_DAYS > 0 )); then
+      log_info "[DRY-RUN] Would prune backups older than $RETENTION_DAYS day(s) (keeping min $KEEP_MIN)"
+    fi
+    return 0
   fi
 
-  if run_archive "$format" "$src_dir" "$backup_file"; then
+  mkdir -p "$BACKUP_DIR"
+  init_log_file "$BACKUP_DIR/backup_log.txt"
+  log_info "----------------------------------------"
+  log_info "Backup started (version $SCRIPT_VERSION)"
+  log_info "Sources: ${SOURCES[*]}"
+  log_info "Destination: $BACKUP_DIR"
+  log_info "Format: $FORMAT"
+
+  if run_archive "$FORMAT" "${SOURCES[0]}" "$backup_file"; then
     local backup_size
     backup_size="$(du -sh "$backup_file" | awk '{print $1}')"
     log_info "Backup completed successfully: $backup_file"
     log_info "Backup Size: $backup_size"
     log_info "Backup Duration: $SECONDS seconds"
   else
-    log_error "Backup failed for source '$src_dir'"
+    log_error "Backup failed for source '${SOURCES[0]}'"
     exit 1
   fi
 
-  if command -v crontab >/dev/null 2>&1; then
-    local self_path
-    self_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-    local cron_expr="0 */$backup_interval * * *"
-    if (( backup_interval == 24 )); then
-      cron_expr="0 0 * * *"
+  if (( SCHEDULE == 1 )); then
+    local interval="${BACKUP_INTERVAL:-24}"
+    if command -v crontab >/dev/null 2>&1; then
+      local self_path
+      self_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+      local cron_expr="0 */$interval * * *"
+      if (( interval == 24 )); then
+        cron_expr="0 0 * * *"
+      fi
+      (crontab -l 2>/dev/null || true; printf '%s /bin/bash "%s" --non-interactive --source "%s" --dest "%s" --format "%s"\n' "$cron_expr" "$self_path" "${SOURCES[0]}" "$BACKUP_DIR" "$FORMAT") | crontab -
+      log_info "Cron job scheduled: $cron_expr"
+    else
+      log_warn "crontab not available; skipping cron scheduling."
     fi
-    (crontab -l 2>/dev/null || true; printf '%s /bin/bash "%s"\n' "$cron_expr" "$self_path") | crontab -
-    log_info "Cron job scheduled: $cron_expr"
-  else
-    log_warn "crontab not available; skipping cron scheduling."
   fi
 
-  find "$backup_dir" -type f \( -name "backup_*.tar.gz" -o -name "backup_*.zip" \) -mtime +7 -delete
-  log_info "Backups older than 7 days have been cleaned up."
+  if (( RETENTION_DAYS > 0 )); then
+    find "$BACKUP_DIR" -type f \( -name "backup_*.tar.gz" -o -name "backup_*.tar" -o -name "backup_*.tar.xz" -o -name "backup_*.tar.zst" -o -name "backup_*.zip" \) -mtime "+$RETENTION_DAYS" -delete
+    log_info "Backups older than $RETENTION_DAYS days have been cleaned up."
+  fi
   log_info "----------------------------------------"
 
-  echo "Backup log saved at: $LOG_FILE"
-  echo "Last 10 log entries:"
-  tail -n 10 "$LOG_FILE"
+  if (( QUIET == 0 )); then
+    echo "Backup log saved at: $LOG_FILE"
+    echo "Last 10 log entries:"
+    tail -n 10 "$LOG_FILE"
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -1,0 +1,30 @@
+# Example configuration file for backup.sh
+# Format: KEY=value (comments start with #)
+# Precedence: CLI flags override config values, which override built-in defaults.
+
+# One or more SOURCE lines (or comma-separated paths)
+SOURCE=/home/user/Documents
+SOURCE=/home/user/Projects
+
+# Destination directory for archives and logs
+BACKUP_DIR=/home/user/backup
+
+# Archive format: tar.gz | tar | tar.xz | tar.zst | zip
+FORMAT=tar.gz
+
+# Optional scheduling (hours 1-24; set SCHEDULE=true to install/update cron job)
+BACKUP_INTERVAL=24
+SCHEDULE=false
+
+# Retention policy
+RETENTION_DAYS=7
+KEEP_MIN=3
+
+# Optional exclusion patterns (repeatable)
+EXCLUDE=*.tmp
+EXCLUDE=node_modules
+# EXCLUDE_FILE=/home/user/.backupignore
+
+# Logging rotation settings (bytes)
+MAX_LOG_BYTES=5242880
+LOG_ROTATE_COUNT=3

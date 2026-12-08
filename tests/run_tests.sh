@@ -75,7 +75,7 @@ else
   fail "Deprecated wrapper behavior unexpected"
 fi
 
-# Source backup.sh to test Step 2 defensive functions
+# Source backup.sh to test Step 2 & Step 3 functions
 # shellcheck source=../backup.sh
 source "$ROOT_DIR/backup.sh"
 
@@ -123,7 +123,7 @@ fi
 
 # Test 6: run_archive captures real failure and cleans up partial temp file
 mkdir -p "$TMP_DIR/dest"
-if run_archive "tar" "$TMP_DIR/nonexistent_source" "$TMP_DIR/dest/fail.tar.gz" 2>/dev/null; then
+if run_archive "tar.gz" "$TMP_DIR/nonexistent_source" "$TMP_DIR/dest/fail.tar.gz" 2>/dev/null; then
   fail "run_archive should fail on nonexistent source"
 else
   if [[ ! -e "$TMP_DIR/dest/fail.tar.gz" ]] && ! find "$TMP_DIR/dest" -name '*.tmp*' | grep -q .; then
@@ -152,7 +152,7 @@ else
   fail "cleanup trap left temporary files behind"
 fi
 
-# Test 8: check_system_paths uses path boundary (allows /etcetera, blocks /etc as non-root)
+# Test 8: check_system_paths uses path boundary
 if (( EUID != 0 )); then
   if check_system_paths "/etcetera" 2>/dev/null && ! check_system_paths "/etc/passwd" 2>/dev/null; then
     pass "check_system_paths enforces boundary checks for system directories"
@@ -161,6 +161,102 @@ if (( EUID != 0 )); then
   fi
 else
   pass "Running as root; skipping non-root check_system_paths test"
+fi
+
+# Test 9: CLI --help and --version
+if "$ROOT_DIR/backup.sh" --help | grep -q -- "--non-interactive" && "$ROOT_DIR/backup.sh" --version | grep -q "backup.sh"; then
+  pass "CLI --help and --version output expected info"
+else
+  fail "CLI --help or --version failed"
+fi
+
+# Test 10: CLI missing option value and unknown flag fail cleanly
+if ! "$ROOT_DIR/backup.sh" --source 2>/dev/null && ! "$ROOT_DIR/backup.sh" --not-a-flag 2>/dev/null; then
+  pass "CLI rejects missing option arguments and unknown flags"
+else
+  fail "CLI failed to reject invalid options"
+fi
+
+# Test 11: Safe config parser loads values without executing commands & CLI overrides config
+mkdir -p "$TMP_DIR/src_cfg" "$TMP_DIR/src_cli"
+echo "hello" > "$TMP_DIR/src_cfg/a.txt"
+echo "world" > "$TMP_DIR/src_cli/b.txt"
+
+cat > "$TMP_DIR/test.conf" <<EOF
+# Comment line
+SOURCE="$TMP_DIR/src_cfg"
+BACKUP_DIR="$TMP_DIR/cfg_dest"
+FORMAT=tar.xz
+RETENTION_DAYS=14
+KEEP_MIN=5
+EXCLUDE='*.log'
+EOF
+
+if (
+  source "$ROOT_DIR/backup.sh"
+  parse_cli_args -c "$TMP_DIR/test.conf" -s "$TMP_DIR/src_cli" -f tar.gz
+  [[ "${SOURCES[0]}" == "$TMP_DIR/src_cli" ]] &&
+    [[ "$BACKUP_DIR" == "$TMP_DIR/cfg_dest" ]] &&
+    [[ "$FORMAT" == "tar.gz" ]] &&
+    [[ "$RETENTION_DAYS" == "14" ]] &&
+    [[ "$KEEP_MIN" == "5" ]] &&
+    [[ "${EXCLUDES[0]}" == "*.log" ]]
+); then
+  pass "Config file parsed safely and CLI flags override config values"
+else
+  fail "Config parsing or CLI override failed"
+fi
+
+# Test 12: Config parser rejects unknown keys and command injection attempts
+cat > "$TMP_DIR/bad_key.conf" <<'EOF'
+UNKNOWN_KEY=123
+EOF
+cat > "$TMP_DIR/inject.conf" <<EOF
+SOURCE=\$(touch $TMP_DIR/pwned)
+EOF
+
+if (
+  err_out="$(load_config_file "$TMP_DIR/bad_key.conf" 2>&1)" && false || [[ "$err_out" == *"Unknown config key"* ]]
+); then
+  pass "Config parser rejects unknown keys"
+else
+  fail "Config parser accepted unknown key"
+fi
+
+(source "$ROOT_DIR/backup.sh"; load_config_file "$TMP_DIR/inject.conf" 2>/dev/null || true)
+if [[ ! -e "$TMP_DIR/pwned" ]]; then
+  pass "Config parser does not execute shell substitutions"
+else
+  fail "Config parser executed command substitution!"
+fi
+
+# Test 13: Non-interactive --dry-run creates nothing on disk
+dry_dest="$TMP_DIR/dry_dest_nonexistent"
+if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/src_cli" -d "$dry_dest" -f tar.gz --non-interactive --dry-run >/dev/null; then
+  if [[ ! -e "$dry_dest" ]]; then
+    pass "--dry-run exits cleanly without creating destination or archives"
+  else
+    fail "--dry-run created files on disk"
+  fi
+else
+  fail "--dry-run exited non-zero"
+fi
+
+# Test 14: Non-interactive fails fast if --source is missing
+if ! "$ROOT_DIR/backup.sh" --non-interactive -d "$TMP_DIR/dest" 2>/dev/null; then
+  pass "--non-interactive fails cleanly when --source is omitted"
+else
+  fail "--non-interactive did not fail when --source was omitted"
+fi
+
+# Test 15: Interactive wizard accepts piped answers cleanly
+wiz_dest="$TMP_DIR/wiz_dest"
+printf '%s\n%s\n%s\n%s\n%s\n' "$TMP_DIR/src_cli" "$wiz_dest" "tar.gz" "none" "y" | \
+  BACKUP_FORCE_WIZARD=1 "$ROOT_DIR/backup.sh" >/dev/null
+if find "$wiz_dest" -maxdepth 1 -name 'backup_*.tar.gz' | grep -q .; then
+  pass "Interactive wizard completed backup end-to-end"
+else
+  fail "Interactive wizard failed to create backup archive"
 fi
 
 echo "Summary: $PASS_COUNT passed, $FAIL_COUNT failed"
