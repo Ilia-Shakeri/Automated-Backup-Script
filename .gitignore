@@ -1,0 +1,28 @@
+# Temporary files and test artifacts
+tests/.tmp/
+*.tmp
+*.bak
+*.log
+backup_log.txt
+
+# Local backup archives and keys
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.zst
+*.zip
+*.sha256
+*.enc
+*.key
+
+# Local configuration overrides
+.env
+backup.conf
+*.local.conf
+
+# OS / Editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*~

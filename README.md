@@ -1,23 +1,33 @@
-# Automated Backup Script  
+# Automated Backup Script
 
-A comprehensive Bash script designed to automate the management of backup processes for directories and files. This script provides customizable options for backup formats, scheduling, and logging, enhancing data protection and management efficiency.  
+A Bash script designed to automate backup management for directories and files, with configurable formats, scheduling, logging, and retention cleanup.
 
-## Features  
-- **Flexible Backup Options**: Supports both `tar` and `zip` formats for backups.  
-- **Automated Scheduling**: Utilizes cron jobs to run backups at user-defined intervals.  
-- **Detailed Logging**: Maintains logs of backup operations for easy tracking and troubleshooting.  
-- **Cleanup Mechanism**: Automatically deletes backups older than seven days to optimize storage.  
-- **User-Friendly Prompts**: Guides users through the backup configuration process with clear input validation.  
+## Features
+- **Flexible Backup Options**: Supports `tar` (`.tar.gz`) and `zip` archive formats.
+- **Automated Scheduling**: Schedules recurring backups via `cron`.
+- **Logging**: Records backup execution details in `backup_log.txt`.
+- **Retention Cleanup**: Cleans up backups older than 7 days.
+- **Interactive Setup**: Guides users through source, destination, format, and interval selection.
 
-## Prerequisites  
-- **Bash Environment**: This script is designed for Linux/Unix environments.  
-- **Cron**: Ensure that cron is installed and running on your system to schedule automated backups.  
-- **Root Access**: Necessary for backing up certain system directories.  
+## Prerequisites
+- **Linux/Unix Bash Environment** (`bash`, `tar`, `gzip`, `zip`, `cron`).
+- **Root Access** (only when backing up protected system directories).
 
-## Installation  
-1. **Clone this repository** or download the script file.  
-   ```bash  
+## Installation & Usage
+1. Clone this repository and enter the directory:
+   ```bash
    git clone https://github.com/Ilia-Shakeri/Automated-Backup-Script.git
    cd Automated-Backup-Script
-   chmod +x backup_script.sh
-   ./backup_script.sh
+   chmod +x backup.sh
+   ./backup.sh
+   ```
+   > **Note:** `Automated Backup Script.sh` is kept as a deprecated compatibility wrapper that forwards to `backup.sh`.
+
+## Testing
+Run the baseline syntax and wrapper tests on Linux/WSL:
+```bash
+bash tests/run_tests.sh
+```
+
+## Changelog
+See [CHANGELOG.md](CHANGELOG.md) for the step-by-step upgrade progress.
