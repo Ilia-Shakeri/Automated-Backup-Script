@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Step 4 - Path Canonicalization, Self-Exclusion, Permissions, Disk Space & Locking
+- Added `expand_tilde`, `canonicalize_path`, `is_subpath`, and `nearest_existing_ancestor` for safe handling of `~`, spaces, relative paths, and trailing slashes.
+- Added self-inclusion protection (`check_self_inclusion`) that rejects `dest == src` and auto-excludes `BACKUP_DIR` when nested inside a source directory.
+- Added real filesystem read/write/traverse checks (`validate_source_path`, `validate_dest_dir`).
+- Added destination free-space pre-flight validation (`check_disk_space` / `--skip-space-check`).
+- Added concurrency locking (`acquire_lock` / `release_lock`) using `flock` with portable atomic `mkdir` + stale PID recovery fallback.
+- Expanded `tests/run_tests.sh` with path canonicalization, space-in-path, nested destination exclusion, disk-space math, and lock-contention tests.
+
 ### Step 3 - Dual-Mode CLI, Interactive Wizard & Safe Config File Support
 - Added full CLI flag parsing (`--source`, `--dest`, `--format`, `--interval`, `--schedule`, `--retention-days`, `--keep-min`, `--exclude`, `--exclude-from`, `--config`, `--dry-run`, `--yes`, `--non-interactive`, `--verbose`, `--quiet`, `--help`, `--version`).
 - Added safe `key=value` config file parser (`load_config_file`) that rejects unknown keys and never executes arbitrary shell code, with `CLI > Config > Defaults` precedence.

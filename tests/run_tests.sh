@@ -259,6 +259,79 @@ else
   fail "Interactive wizard failed to create backup archive"
 fi
 
+# Test 16: Tilde expansion and path canonicalization handle spaces & trailing slashes
+mkdir -p "$TMP_DIR/space dir/sub"
+echo "spaced" > "$TMP_DIR/space dir/sub/file with spaces.txt"
+exp_home="$(HOME="/tmp/my_home" expand_tilde "~/docs")"
+canon_space="$(canonicalize_path "$TMP_DIR/space dir/./sub/../sub/")"
+if [[ "$exp_home" == "/tmp/my_home/docs" ]] && [[ "$canon_space" == "$TMP_DIR/space dir/sub" ]]; then
+  pass "Tilde expansion and path canonicalization work with spaces and trailing slashes"
+else
+  fail "Path canonicalization failed (exp='$exp_home', canon='$canon_space')"
+fi
+
+# Test 17: Paths with spaces back up cleanly
+space_dest="$TMP_DIR/dest with spaces"
+if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/space dir" -d "$space_dest" -f tar.gz --non-interactive >/dev/null; then
+  archive_sp="$(find "$space_dest" -maxdepth 1 -name 'backup_*.tar.gz' | head -n 1)"
+  if [[ -n "$archive_sp" ]] && tar -tzf "$archive_sp" | grep -q "file with spaces.txt"; then
+    pass "Backup handles source and destination paths containing spaces"
+  else
+    fail "Space-path archive missing expected file"
+  fi
+else
+  fail "Backup failed for paths with spaces"
+fi
+
+# Test 18: Self-inclusion check rejects dest == src and auto-excludes nested dest
+if ! check_self_inclusion "$TMP_DIR/src_cli" "$TMP_DIR/src_cli" 2>/dev/null; then
+  pass "check_self_inclusion rejects destination equal to source"
+else
+  fail "check_self_inclusion allowed dest == src"
+fi
+
+nested_src="$TMP_DIR/nested_src"
+nested_dest="$nested_src/backups"
+mkdir -p "$nested_dest"
+echo "keep_me" > "$nested_src/data.txt"
+echo "ignore_me" > "$nested_dest/old.tar.gz"
+if "$ROOT_DIR/backup.sh" -s "$nested_src" -d "$nested_dest" -f tar.gz --non-interactive >/dev/null 2>"$TMP_DIR/nested_err.txt"; then
+  nested_arc="$(find "$nested_dest" -maxdepth 1 -name 'backup_*.tar.gz' | head -n 1)"
+  if [[ -n "$nested_arc" ]] && tar -tzf "$nested_arc" | grep -q "data.txt" && ! tar -tzf "$nested_arc" | grep -q "old.tar.gz"; then
+    pass "Self-inclusion guard auto-excludes nested destination directory"
+  else
+    fail "Nested destination was not excluded from archive"
+  fi
+else
+  fail "Backup failed with nested destination"
+fi
+
+# Test 19: Disk space pre-flight math catches insufficient space
+if has_sufficient_space 1000 5000 && ! has_sufficient_space 5000 5100; then
+  pass "has_sufficient_space enforces size + safety buffer"
+else
+  fail "has_sufficient_space buffer check failed"
+fi
+
+# Test 20: Concurrency lock blocks overlapping runs and releases cleanly
+lock_test_dir="$TMP_DIR/lock_test"
+mkdir -p "$lock_test_dir"
+if (
+  acquire_lock "$lock_test_dir"
+  # Second lock attempt in subshell must fail while first holds lock
+  if (acquire_lock "$lock_test_dir" 2>/dev/null); then
+    exit 1
+  fi
+  release_lock
+  # After release, acquiring lock again must succeed
+  acquire_lock "$lock_test_dir"
+  release_lock
+); then
+  pass "Concurrency lock blocks concurrent execution and releases cleanly"
+else
+  fail "Concurrency lock behavior failed"
+fi
+
 echo "Summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

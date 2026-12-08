@@ -5,6 +5,8 @@ A defensive, production-oriented Bash CLI and automation script for creating, sc
 ## Features
 - **Dual-Mode Operation**: Run with CLI flags (`--non-interactive`), a `key=value` config file (`--config`), or the interactive setup wizard.
 - **Defensive Execution**: Runs with `set -Eeuo pipefail`, `EXIT`/`INT`/`TERM` cleanup traps, and pre-run dependency checks.
+- **Path Safety & Self-Exclusion**: Canonicalizes paths, safely expands `~`, handles spaces in filenames, verifies read/write permissions, and automatically excludes `BACKUP_DIR` when nested inside a source directory.
+- **Pre-Flight Space & Concurrency Guards**: Checks available destination disk space (`df` vs `du`, overridable with `--skip-space-check`) and prevents overlapping runs using `flock` (with atomic `mkdir` fallback).
 - **Flexible Backup Formats**: Supports `tar.gz`, `tar`, `tar.xz`, `tar.zst`, and `zip` with atomic temp-file writes.
 - **Dry-Run Mode**: Preview backup actions safely with `-n` / `--dry-run`.
 - **Secure Logging & Rotation**: ISO-8601 structured logs with `0640` permissions, symlink protection, and automatic size-based rotation.
@@ -14,7 +16,7 @@ A defensive, production-oriented Bash CLI and automation script for creating, sc
 ## Prerequisites
 - **Linux/Unix Bash Environment** (`bash`, `tar`, `du`, `df`, `awk`, `find`, `wc`, `tail`).
 - **Compression Tools**: `gzip` (for `tar.gz`), `xz` (for `tar.xz`), `zstd` (for `tar.zst`), `zip` (for `zip`).
-- **Optional Tools**: `cron` (for automated scheduling), `shellcheck` (for static linting).
+- **Optional Tools**: `flock` (falls back to `mkdir` locking if absent), `cron` (for automated scheduling), `shellcheck` (for static linting).
 - **Root Access**: Only required when backing up protected system directories (`/etc`, `/var`, `/root`, etc.).
 
 ## Installation & Usage

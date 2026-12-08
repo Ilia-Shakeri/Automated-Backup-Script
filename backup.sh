@@ -8,6 +8,7 @@ SECONDS=0
 # Runtime defaults
 declare -a SOURCES=()
 declare -a EXCLUDES=()
+declare -a AUTO_EXCLUDES=()
 BACKUP_DIR=""
 FORMAT="tar.gz"
 BACKUP_INTERVAL=""
@@ -21,12 +22,16 @@ NON_INTERACTIVE=0
 AUTO_YES=0
 VERBOSE=0
 QUIET=0
+SKIP_SPACE_CHECK=0
 
 LOG_FILE=""
 MAX_LOG_BYTES="${BACKUP_MAX_LOG_BYTES:-5242880}"
 LOG_ROTATE_COUNT="${BACKUP_LOG_ROTATE_COUNT:-3}"
 TEMP_ARCHIVE=""
 declare -a TEMP_FILES=()
+LOCK_FILE=""
+LOCK_DIR=""
+LOCK_FD=""
 
 # System directories that typically require elevated privileges to read completely
 SYSTEM_PATHS=("/etc" "/var" "/root" "/usr" "/boot" "/bin" "/sbin")
@@ -48,6 +53,7 @@ Options:
   -e, --exclude <pattern>      Exclude pattern passed to archiver (repeatable)
       --exclude-from <file>    Read exclude patterns from file
   -c, --config <file>          Load settings from a key=value config file
+      --skip-space-check       Bypass pre-flight destination free space check
   -n, --dry-run                Preview actions without writing archives or deleting files
   -y, --yes                    Skip confirmation prompt
       --non-interactive        Fail instead of prompting for missing inputs
@@ -110,6 +116,77 @@ strip_matching_quotes() {
     fi
   fi
   printf '%s' "$s"
+}
+
+expand_tilde() {
+  local path="$1"
+  if [[ "$path" == "~" ]]; then
+    printf '%s' "$HOME"
+  elif [[ "$path" == "~/"* ]]; then
+    printf '%s/%s' "$HOME" "${path:2}"
+  else
+    printf '%s' "$path"
+  fi
+}
+
+canonicalize_path() {
+  local raw="$1"
+  raw="$(expand_tilde "$raw")"
+
+  if command -v realpath >/dev/null 2>&1; then
+    local resolved=""
+    if resolved="$(realpath -m "$raw" 2>/dev/null)"; then
+      printf '%s' "$resolved"
+      return 0
+    fi
+  fi
+
+  # Portable fallback when realpath -m is unavailable
+  local prefix=""
+  if [[ "$raw" != /* ]]; then
+    raw="$(pwd -P)/$raw"
+  fi
+  local -a parts=()
+  local IFS='/'
+  local seg
+  for seg in $raw; do
+    case "$seg" in
+      ""|".") continue ;;
+      "..")
+        if (( ${#parts[@]} > 0 )); then
+          unset 'parts[${#parts[@]}-1]'
+        fi
+        ;;
+      *) parts+=("$seg") ;;
+    esac
+  done
+  if (( ${#parts[@]} == 0 )); then
+    printf '/'
+  else
+    printf '/%s' "${parts[*]}"
+  fi
+}
+
+is_subpath() {
+  local child="$1"
+  local parent="$2"
+
+  [[ "$child" == "$parent" ]] && return 0
+  if [[ "$parent" == "/" ]]; then
+    [[ "$child" == /* ]] && return 0
+  fi
+  [[ "$child" == "$parent/"* ]]
+}
+
+nearest_existing_ancestor() {
+  local path="$1"
+  while [[ ! -e "$path" ]]; do
+    local parent
+    parent="$(dirname "$path")"
+    [[ "$parent" == "$path" ]] && break
+    path="$parent"
+  done
+  printf '%s' "$path"
 }
 
 parse_bool() {
@@ -230,6 +307,12 @@ load_config_file() {
         fi
         LOG_ROTATE_COUNT="$val"
         ;;
+      SKIP_SPACE_CHECK)
+        if ! SKIP_SPACE_CHECK="$(parse_bool "$val")"; then
+          log_error "Invalid boolean SKIP_SPACE_CHECK '$val' in $file:$line_no"
+          return 1
+        fi
+        ;;
       DRY_RUN)
         if ! DRY_RUN="$(parse_bool "$val")"; then
           log_error "Invalid boolean DRY_RUN '$val' in $file:$line_no"
@@ -267,7 +350,6 @@ require_arg_value() {
 }
 
 parse_cli_args() {
-  # First pass: locate --config/-c so CLI flags always override config settings
   local -a args=("$@")
   local i=0
   while (( i < ${#args[@]} )); do
@@ -423,6 +505,10 @@ parse_cli_args() {
       --config=*)
         shift
         ;;
+      --skip-space-check)
+        SKIP_SPACE_CHECK=1
+        shift
+        ;;
       -n|--dry-run)
         DRY_RUN=1
         shift
@@ -523,6 +609,60 @@ register_temp_file() {
   TEMP_FILES+=("$1")
 }
 
+acquire_lock() {
+  local lock_base="$1"
+  LOCK_FILE="${lock_base}/.backup.lock"
+
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      log_error "Another backup process holds lock: $LOCK_FILE"
+      exec 9>&-
+      return 1
+    fi
+    LOCK_FD=9
+    printf '%s\n' "$$" >&9
+    return 0
+  fi
+
+  # Portable atomic mkdir lock fallback (with stale PID recovery)
+  local lock_dir="${lock_base}/.backup.lock.d"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    LOCK_DIR="$lock_dir"
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    return 0
+  fi
+
+  if [[ -f "$lock_dir/pid" ]]; then
+    local old_pid
+    old_pid="$(tr -d '[:space:]' < "$lock_dir/pid" 2>/dev/null || true)"
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+      log_warn "Removing stale lock held by exited PID $old_pid"
+      rm -rf -- "$lock_dir"
+      if mkdir "$lock_dir" 2>/dev/null; then
+        LOCK_DIR="$lock_dir"
+        printf '%s\n' "$$" > "$lock_dir/pid"
+        return 0
+      fi
+    fi
+  fi
+
+  log_error "Another backup process holds lock: $lock_dir"
+  return 1
+}
+
+release_lock() {
+  if [[ -n "${LOCK_FD:-}" ]]; then
+    flock -u "$LOCK_FD" 2>/dev/null || true
+    eval "exec ${LOCK_FD}>&-" 2>/dev/null || true
+    LOCK_FD=""
+  fi
+  if [[ -n "${LOCK_DIR:-}" && -d "$LOCK_DIR" ]]; then
+    rm -rf -- "$LOCK_DIR"
+    LOCK_DIR=""
+  fi
+}
+
 cleanup() {
   local exit_code=$?
 
@@ -536,6 +676,8 @@ cleanup() {
       rm -rf -- "$f"
     fi
   done
+
+  release_lock
 
   if (( exit_code != 0 )); then
     local msg="[$(timestamp_iso)] [ERROR] Backup script aborted with exit code $exit_code"
@@ -589,6 +731,115 @@ check_system_paths() {
   return 0
 }
 
+validate_source_path() {
+  local src="$1"
+  if [[ ! -e "$src" ]]; then
+    log_error "Source path does not exist: $src"
+    return 1
+  fi
+  if [[ ! -r "$src" ]]; then
+    log_error "Source path is not readable: $src"
+    return 1
+  fi
+  if [[ -d "$src" && ! -x "$src" ]]; then
+    log_error "Source directory is not traversable (missing +x): $src"
+    return 1
+  fi
+  check_system_paths "$src"
+}
+
+validate_dest_dir() {
+  local dest="$1"
+  if [[ -e "$dest" ]]; then
+    if [[ ! -d "$dest" ]]; then
+      log_error "Backup destination exists and is not a directory: $dest"
+      return 1
+    fi
+    if [[ ! -w "$dest" || ! -x "$dest" ]]; then
+      log_error "Backup destination is not writable: $dest"
+      return 1
+    fi
+  else
+    local ancestor
+    ancestor="$(nearest_existing_ancestor "$dest")"
+    if [[ ! -d "$ancestor" || ! -w "$ancestor" || ! -x "$ancestor" ]]; then
+      log_error "Cannot create backup destination '$dest': ancestor '$ancestor' is not writable"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+check_self_inclusion() {
+  local dest="$1"
+  shift
+  AUTO_EXCLUDES=()
+
+  local src
+  for src in "$@"; do
+    if [[ "$dest" == "$src" ]]; then
+      log_error "Backup destination '$dest' cannot be the same as source '$src'."
+      return 1
+    fi
+    if is_subpath "$dest" "$src"; then
+      local rel=""
+      if [[ "$src" == "/" ]]; then
+        rel="${dest#/}"
+      else
+        rel="${dest#"$src"/}"
+      fi
+      local base_src
+      base_src="$(basename "$src")"
+      AUTO_EXCLUDES+=("${base_src}/${rel}")
+      log_warn "Destination '$dest' is inside source '$src'; automatically excluding '${base_src}/${rel}'."
+    fi
+  done
+  return 0
+}
+
+has_sufficient_space() {
+  local required_kb="$1"
+  local avail_kb="$2"
+  # Require estimated size + 5% safety buffer (minimum 1024 KB headroom)
+  local buffer_kb=$(( required_kb / 20 ))
+  (( buffer_kb < 1024 )) && buffer_kb=1024
+  local needed_kb=$(( required_kb + buffer_kb ))
+  (( avail_kb >= needed_kb ))
+}
+
+check_disk_space() {
+  local dest="$1"
+  shift
+  (( SKIP_SPACE_CHECK == 1 )) && return 0
+
+  local probe_dir
+  probe_dir="$(nearest_existing_ancestor "$dest")"
+
+  local avail_kb
+  avail_kb="$(df -Pk "$probe_dir" | awk 'NR==2 {print $4}')"
+  if [[ ! "$avail_kb" =~ ^[0-9]+$ ]]; then
+    log_warn "Unable to determine free disk space for '$probe_dir'; skipping check."
+    return 0
+  fi
+
+  local total_kb=0
+  local src
+  for src in "$@"; do
+    local src_kb
+    src_kb="$(du -sk "$src" 2>/dev/null | awk '{print $1}')"
+    if [[ "$src_kb" =~ ^[0-9]+$ ]]; then
+      total_kb=$((total_kb + src_kb))
+    fi
+  done
+
+  log_debug "Estimated source size: ${total_kb} KB; available at '$probe_dir': ${avail_kb} KB"
+  if ! has_sufficient_space "$total_kb" "$avail_kb"; then
+    log_error "Insufficient disk space in '$probe_dir': need ~${total_kb} KB (+buffer), only ${avail_kb} KB available."
+    return 1
+  fi
+  return 0
+}
+
 prompt_interactive_wizard() {
   echo "Welcome To Automated Backup Script (v$SCRIPT_VERSION)"
 
@@ -597,13 +848,8 @@ prompt_interactive_wizard() {
     local src_input=""
     while true; do
       read -r -p "Enter the directory/file to backup (Enter for $default_src): " src_input
-      src_input="${src_input:-$default_src}"
-      if [[ -z "$src_input" ]]; then
-        log_error "Input cannot be empty. Please enter a valid path."
-      elif [[ ! -e "$src_input" ]]; then
-        log_error "The file or directory does not exist: $src_input. Try again."
-      else
-        check_system_paths "$src_input"
+      src_input="$(canonicalize_path "${src_input:-$default_src}")"
+      if validate_source_path "$src_input"; then
         SOURCES=("$src_input")
         break
       fi
@@ -615,10 +861,8 @@ prompt_interactive_wizard() {
     local dest_input=""
     while true; do
       read -r -p "Enter the backup destination (Enter for $default_backup): " dest_input
-      dest_input="${dest_input:-$default_backup}"
-      if [[ -e "$dest_input" && ! -d "$dest_input" ]]; then
-        log_error "The backup destination exists but is not a directory. Try again."
-      else
+      dest_input="$(canonicalize_path "${dest_input:-$default_backup}")"
+      if validate_dest_dir "$dest_input"; then
         BACKUP_DIR="$dest_input"
         break
       fi
@@ -665,12 +909,17 @@ run_archive() {
   TEMP_ARCHIVE="$tmp_file"
   local status=0
 
-  local -a tar_flags=("-cf" "$tmp_file")
+  local -a tar_args=()
+  local pat
+  for pat in "${AUTO_EXCLUDES[@]:-}" "${EXCLUDES[@]:-}"; do
+    [[ -n "$pat" ]] && tar_args+=("--exclude=$pat")
+  done
+
   case "$format" in
-    tar.gz) tar_flags=("-czf" "$tmp_file") ;;
-    tar.xz) tar_flags=("-cJf" "$tmp_file") ;;
-    tar.zst) tar_flags=("--zstd" "-cf" "$tmp_file") ;;
-    tar) tar_flags=("-cf" "$tmp_file") ;;
+    tar.gz) tar_args+=("-czf" "$tmp_file") ;;
+    tar.xz) tar_args+=("-cJf" "$tmp_file") ;;
+    tar.zst) tar_args+=("--zstd" "-cf" "$tmp_file") ;;
+    tar) tar_args+=("-cf" "$tmp_file") ;;
   esac
 
   if [[ "$format" == "zip" ]]; then
@@ -684,7 +933,7 @@ run_archive() {
       TEMP_ARCHIVE=""
     fi
   else
-    if tar "${tar_flags[@]}" -C "$(dirname "$src_dir")" "$(basename "$src_dir")" >> "$LOG_FILE" 2>&1; then
+    if tar "${tar_args[@]}" -C "$(dirname "$src_dir")" "$(basename "$src_dir")" >> "$LOG_FILE" 2>&1; then
       mv -f "$tmp_file" "$target_file"
       TEMP_ARCHIVE=""
       status=0
@@ -736,23 +985,23 @@ main() {
     fi
   fi
 
-  BACKUP_DIR="${BACKUP_DIR:-$HOME/backup}"
+  BACKUP_DIR="$(canonicalize_path "${BACKUP_DIR:-$HOME/backup}")"
 
+  local -a canonical_sources=()
   local src
   for src in "${SOURCES[@]}"; do
-    if [[ ! -e "$src" ]]; then
-      log_error "Source path does not exist: $src"
-      exit 1
-    fi
-    check_system_paths "$src"
+    canonical_sources+=("$(canonicalize_path "$src")")
+  done
+  SOURCES=("${canonical_sources[@]}")
+
+  for src in "${SOURCES[@]}"; do
+    validate_source_path "$src"
   done
 
-  if [[ -e "$BACKUP_DIR" && ! -d "$BACKUP_DIR" ]]; then
-    log_error "Backup destination exists and is not a directory: $BACKUP_DIR"
-    exit 1
-  fi
-
+  validate_dest_dir "$BACKUP_DIR"
+  check_self_inclusion "$BACKUP_DIR" "${SOURCES[@]}"
   check_dependencies "$FORMAT"
+  check_disk_space "$BACKUP_DIR" "${SOURCES[@]}"
 
   if (( QUIET == 0 )); then
     echo "======================================================"
@@ -796,6 +1045,7 @@ main() {
   fi
 
   mkdir -p "$BACKUP_DIR"
+  acquire_lock "$BACKUP_DIR"
   init_log_file "$BACKUP_DIR/backup_log.txt"
   log_info "----------------------------------------"
   log_info "Backup started (version $SCRIPT_VERSION)"
