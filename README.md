@@ -1,17 +1,19 @@
 # Automated Backup Script
 
-A Bash script designed to automate backup management for directories and files, with configurable formats, scheduling, logging, and retention cleanup.
+A defensive, production-oriented Bash script for automating directory and file backups with strict error handling, secure logging, atomic archiving, scheduling, and retention management.
 
 ## Features
-- **Flexible Backup Options**: Supports `tar` (`.tar.gz`) and `zip` archive formats.
-- **Automated Scheduling**: Schedules recurring backups via `cron`.
-- **Logging**: Records backup execution details in `backup_log.txt`.
+- **Defensive Execution**: Runs with `set -Eeuo pipefail`, `EXIT`/`INT`/`TERM` cleanup traps, and pre-run dependency checks.
+- **Flexible Backup Options**: Supports `tar` (`.tar.gz`) and `zip` archive formats with atomic temp-file writes.
+- **Secure Logging & Rotation**: ISO-8601 structured logs with `0640` permissions, symlink protection, and automatic size-based rotation.
+- **Automated Scheduling**: Schedules recurring backups via `cron` (with validated `1–24` hour intervals).
 - **Retention Cleanup**: Cleans up backups older than 7 days.
 - **Interactive Setup**: Guides users through source, destination, format, and interval selection.
 
 ## Prerequisites
-- **Linux/Unix Bash Environment** (`bash`, `tar`, `gzip`, `zip`, `cron`).
-- **Root Access** (only when backing up protected system directories).
+- **Linux/Unix Bash Environment** (`bash`, `tar`, `gzip`, `du`, `df`, `awk`, `find`, `wc`, `tail`).
+- **Optional Tools**: `zip` (for zip backups), `cron` (for automated scheduling), `shellcheck` (for static linting).
+- **Root Access**: Only required when backing up protected system directories (`/etc`, `/var`, `/root`, etc.).
 
 ## Installation & Usage
 1. Clone this repository and enter the directory:
@@ -24,7 +26,7 @@ A Bash script designed to automate backup management for directories and files, 
    > **Note:** `Automated Backup Script.sh` is kept as a deprecated compatibility wrapper that forwards to `backup.sh`.
 
 ## Testing
-Run the baseline syntax and wrapper tests on Linux/WSL:
+Run the test suite on Linux/WSL:
 ```bash
 bash tests/run_tests.sh
 ```

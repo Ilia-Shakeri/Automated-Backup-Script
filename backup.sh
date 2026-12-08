@@ -1,156 +1,334 @@
-#!/bin/bash
-
-clear
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
 
 SECONDS=0
- 
-echo "Welcome To My Automated Backup Script"
 
-#list of system directories that needs root access
-System_Paths=("/etc" "/var" "/root" "/usr" "/boot" "/bin" "/sbin")
+# Runtime defaults (overridable in later steps via CLI/config)
+LOG_FILE=""
+MAX_LOG_BYTES="${BACKUP_MAX_LOG_BYTES:-5242880}"
+LOG_ROTATE_COUNT="${BACKUP_LOG_ROTATE_COUNT:-3}"
+TEMP_ARCHIVE=""
+declare -a TEMP_FILES=()
 
-#function to check if the src dir is a system dir
-function check_system_paths() {
-	for path in "${System_Paths[@]}"; do
-		if [[ "$Src_Dir" == "$path"* ]]; then
-			if [ "$EUID" -ne 0 ]; then
-				echo "Error: Backup for $Src_Dir requires root access."
-				exit 1
-			fi 
-		fi
-	done 
+# System directories that typically require elevated privileges to read completely
+SYSTEM_PATHS=("/etc" "/var" "/root" "/usr" "/boot" "/bin" "/sbin")
+
+timestamp_iso() {
+  date +"%Y-%m-%dT%H:%M:%S%z"
 }
 
-#we take file and destination and make sure it's not empty
-while true; do
-	read -p "Enter the directories/files to backup (Enter for /home/$(whoami)): " Src_Dir
-	Src_Dir=${Src_Dir:-"/home/$(whoami)"}
+write_log_line() {
+  local level="$1"
+  local message="$2"
+  local line
+  line="[$(timestamp_iso)] [$level] $message"
 
-	if [[ -z "$Src_Dir" ]]; then
-		echo "Error: Input cannot be empty, Please enter a valid path."
-	elif [[ ! -e "$Src_Dir" ]]; then
-		echo "Error: The file or directiory does not exist. Try again."
-	else
-		check_system_paths 
-		break
-	fi
-done 
+  if [[ "$level" == "ERROR" || "$level" == "WARN" ]]; then
+    printf '%s\n' "$line" >&2
+  else
+    printf '%s\n' "$line"
+  fi
 
-#take the destination
-while true; do
-	read -p "Enter the backup destionation (Enter for ~/Backup): " Backup_Dir
-	Backup_Dir=${Backup_Dir:-"$HOME/backup"}
-	if [ -e "$Backup_Dir" ] && [ ! -d "$Backup_Dir" ]; then
-		echo "Error: The backup destination exists but it's not a directory. Try again."
-	elif [ ! -e "$Backup_Dir" ]; then
-		mkdir -p "$Backup_Dir" || { echo "Error: Failed to create backup directory."; exit 1; }
-		break
-	else
-		break 
-	fi
-done 
+  if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+    printf '%s\n' "$line" >> "$LOG_FILE"
+  fi
+}
 
-#we take the backup format
-while true; do
-	read -p "Choose backup format (tar or zip) [Enter for tar]: " Format
-	Format=${Format:-"tar"}
-	Format=$(echo "$Format" | tr '[:upper:]' '[:lower:]')
-	
-	if [[ "$Format" == "tar" || "$Format" == "zip" ]]; then
-		break
-	else
-		echo "Error: Invalid format! Please enter 'tar' or 'zip'."
-	fi
-done 
+log_info() {
+  write_log_line "INFO" "$1"
+}
 
-#take the backup interval in hours
-while true; do 
-	read -p "How often should the backup run? (in hours, Default: 24): " Backup_Interval
-	Backup_Interval=${Backup_Interval:-0}
+log_warn() {
+  write_log_line "WARN" "$1"
+}
 
-	if [[ "$Backup_Interval" =~ ^[0-9]+$ ]]; then
-		break 
-	else
-		echo "Error: Please enter a valid number."
-	fi 
-done 
+log_error() {
+  write_log_line "ERROR" "$1"
+}
 
-clear
+rotate_log_if_needed() {
+  local file="$1"
+  local max_bytes="${2:-5242880}"
+  local keep_count="${3:-3}"
 
-#Display the collected information
-echo "======================================================"
-echo "Backup Directories/Files: $Src_Dir"
-echo "Backup Destination: $Backup_Dir"
-echo "Backup Format: $Format"
-echo "Backup Interval: $Backup_Interval"
-echo "======================================================"
+  [[ -f "$file" && ! -L "$file" ]] || return 0
+  [[ "$max_bytes" =~ ^[0-9]+$ ]] || return 0
+  (( max_bytes > 0 )) || return 0
 
-#now we proceed the settings
-read -p "Proceed with these settings? (y/n): " confirm
-[[ "$confirm" != "y" ]] && echo "Backup Cancelled." && exit 1
+  local size
+  size="$(wc -c < "$file" | tr -d '[:space:]')"
+  if (( size >= max_bytes )); then
+    local i
+    for (( i = keep_count; i >= 1; i-- )); do
+      local prev=$((i - 1))
+      if (( prev == 0 )); then
+        mv -f "$file" "${file}.1"
+      elif [[ -f "${file}.${prev}" ]]; then
+        mv -f "${file}.${prev}" "${file}.${i}"
+      fi
+    done
+  fi
+}
 
-clear
+init_log_file() {
+  local file="$1"
+  local dir
+  dir="$(dirname "$file")"
 
-#making the log file
-Log_file="$Backup_Dir/backup_log.txt"
-echo "----------------------------------------" >> "$Log_file"
-echo "Backup started at: $(date)" >> "$Log_file"
-echo "Source Directory: $Src_Dir" >> "$Log_file"
-echo "Backup Destination: $Backup_Dir" >>"$Log_file"
-echo "Backup Format: $Format" >> "$Log_file"
+  mkdir -p "$dir"
+  if [[ -L "$file" ]]; then
+    log_error "Refusing to write to symlinked log file: $file"
+    return 1
+  fi
 
-#give permission to write in backup log
-touch "$Log_file"
-chmod 666 "$Log_file"
+  rotate_log_if_needed "$file" "$MAX_LOG_BYTES" "$LOG_ROTATE_COUNT"
 
-#now we make backup files based on format and with date names
-TimeStamp=$(date +"%Y-%m-%d_%H-%M-%S")
+  if [[ ! -e "$file" ]]; then
+    (
+      umask 027
+      : > "$file"
+    )
+  fi
+  chmod 640 "$file"
+  LOG_FILE="$file"
+}
 
-if [ "$Format" = "tar" ]; then 
-	Backup_File="$Backup_Dir/backup_$TimeStamp.tar.gz"
-else
-	Backup_File="$Backup_Dir/backup_$TimeStamp.zip"
+register_temp_file() {
+  TEMP_FILES+=("$1")
+}
+
+cleanup() {
+  local exit_code=$?
+
+  if [[ -n "${TEMP_ARCHIVE:-}" && -e "$TEMP_ARCHIVE" ]]; then
+    rm -f -- "$TEMP_ARCHIVE"
+  fi
+
+  local f
+  for f in "${TEMP_FILES[@]:-}"; do
+    if [[ -n "$f" && -e "$f" ]]; then
+      rm -rf -- "$f"
+    fi
+  done
+
+  if (( exit_code != 0 )); then
+    # Use direct stderr + log write to avoid masking errors inside trap
+    local msg="[$(timestamp_iso)] [ERROR] Backup script aborted with exit code $exit_code"
+    printf '%s\n' "$msg" >&2
+    if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+      printf '%s\n' "$msg" >> "$LOG_FILE" || true
+    fi
+  fi
+
+  return "$exit_code"
+}
+
+check_dependencies() {
+  local format="${1:-tar}"
+  local -a required_cmds=("tar" "gzip" "du" "df" "awk" "find" "date" "wc" "tail")
+  local -a missing=()
+
+  if [[ "$format" == "zip" ]]; then
+    required_cmds+=("zip")
+  fi
+
+  local cmd
+  for cmd in "${required_cmds[@]}"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      missing+=("$cmd")
+    fi
+  done
+
+  if (( ${#missing[@]} > 0 )); then
+    log_error "Missing required dependencies: ${missing[*]}"
+    return 1
+  fi
+  return 0
+}
+
+check_system_paths() {
+  local src_dir="$1"
+  local path
+  for path in "${SYSTEM_PATHS[@]}"; do
+    if [[ "$src_dir" == "$path" || "$src_dir" == "$path/"* ]]; then
+      if [[ "$EUID" -ne 0 ]]; then
+        log_error "Backup for system path '$src_dir' requires root access."
+        return 1
+      fi
+    fi
+  done
+  return 0
+}
+
+run_archive() {
+  local format="$1"
+  local src_dir="$2"
+  local target_file="$3"
+  local tmp_file="${target_file}.tmp.$$"
+
+  TEMP_ARCHIVE="$tmp_file"
+  local status=0
+
+  if [[ "$format" == "tar" ]]; then
+    if tar -czf "$tmp_file" -C "$(dirname "$src_dir")" "$(basename "$src_dir")" >> "$LOG_FILE" 2>&1; then
+      mv -f "$tmp_file" "$target_file"
+      TEMP_ARCHIVE=""
+      status=0
+    else
+      status=$?
+      rm -f -- "$tmp_file"
+      TEMP_ARCHIVE=""
+    fi
+  elif [[ "$format" == "zip" ]]; then
+    if zip -r "$tmp_file" "$src_dir" >> "$LOG_FILE" 2>&1; then
+      mv -f "$tmp_file" "$target_file"
+      TEMP_ARCHIVE=""
+      status=0
+    else
+      status=$?
+      rm -f -- "$tmp_file"
+      TEMP_ARCHIVE=""
+    fi
+  else
+    log_error "Unsupported format: $format"
+    TEMP_ARCHIVE=""
+    return 1
+  fi
+
+  return "$status"
+}
+
+main() {
+  trap cleanup EXIT INT TERM
+
+  echo "Welcome To Automated Backup Script"
+
+  local default_src="/home/$(whoami)"
+  local src_dir=""
+  while true; do
+    read -r -p "Enter the directory/file to backup (Enter for $default_src): " src_dir
+    src_dir="${src_dir:-$default_src}"
+
+    if [[ -z "$src_dir" ]]; then
+      log_error "Input cannot be empty. Please enter a valid path."
+    elif [[ ! -e "$src_dir" ]]; then
+      log_error "The file or directory does not exist: $src_dir. Try again."
+    else
+      check_system_paths "$src_dir"
+      break
+    fi
+  done
+
+  local default_backup="$HOME/backup"
+  local backup_dir=""
+  while true; do
+    read -r -p "Enter the backup destination (Enter for $default_backup): " backup_dir
+    backup_dir="${backup_dir:-$default_backup}"
+    if [[ -e "$backup_dir" && ! -d "$backup_dir" ]]; then
+      log_error "The backup destination exists but is not a directory. Try again."
+    elif [[ ! -e "$backup_dir" ]]; then
+      if ! mkdir -p "$backup_dir"; then
+        log_error "Failed to create backup directory: $backup_dir"
+        exit 1
+      fi
+      break
+    else
+      break
+    fi
+  done
+
+  local format=""
+  while true; do
+    read -r -p "Choose backup format (tar or zip) [Enter for tar]: " format
+    format="${format:-tar}"
+    format="${format,,}"
+
+    if [[ "$format" == "tar" || "$format" == "zip" ]]; then
+      break
+    else
+      log_error "Invalid format '$format'! Please enter 'tar' or 'zip'."
+    fi
+  done
+
+  check_dependencies "$format"
+
+  local backup_interval=""
+  while true; do
+    read -r -p "How often should the backup run? (in hours, 1-24, Default: 24): " backup_interval
+    backup_interval="${backup_interval:-24}"
+
+    if [[ "$backup_interval" =~ ^[0-9]+$ ]] && (( backup_interval >= 1 && backup_interval <= 24 )); then
+      break
+    else
+      log_error "Please enter a valid number between 1 and 24."
+    fi
+  done
+
+  echo "======================================================"
+  echo "Backup Source:      $src_dir"
+  echo "Backup Destination: $backup_dir"
+  echo "Backup Format:      $format"
+  echo "Backup Interval:    Every $backup_interval hour(s)"
+  echo "======================================================"
+
+  local confirm=""
+  read -r -p "Proceed with these settings? (y/n): " confirm
+  confirm="${confirm,,}"
+  if [[ "$confirm" != "y" && "$confirm" != "yes" ]]; then
+    log_warn "Backup cancelled by user."
+    exit 0
+  fi
+
+  init_log_file "$backup_dir/backup_log.txt"
+  log_info "----------------------------------------"
+  log_info "Backup started"
+  log_info "Source Directory: $src_dir"
+  log_info "Backup Destination: $backup_dir"
+  log_info "Backup Format: $format"
+
+  local timestamp
+  timestamp="$(date +"%Y-%m-%d_%H-%M-%S")"
+  local backup_file=""
+  if [[ "$format" == "tar" ]]; then
+    backup_file="$backup_dir/backup_${timestamp}.tar.gz"
+  else
+    backup_file="$backup_dir/backup_${timestamp}.zip"
+  fi
+
+  if run_archive "$format" "$src_dir" "$backup_file"; then
+    local backup_size
+    backup_size="$(du -sh "$backup_file" | awk '{print $1}')"
+    log_info "Backup completed successfully: $backup_file"
+    log_info "Backup Size: $backup_size"
+    log_info "Backup Duration: $SECONDS seconds"
+  else
+    log_error "Backup failed for source '$src_dir'"
+    exit 1
+  fi
+
+  if command -v crontab >/dev/null 2>&1; then
+    local self_path
+    self_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+    local cron_expr="0 */$backup_interval * * *"
+    if (( backup_interval == 24 )); then
+      cron_expr="0 0 * * *"
+    fi
+    (crontab -l 2>/dev/null || true; printf '%s /bin/bash "%s"\n' "$cron_expr" "$self_path") | crontab -
+    log_info "Cron job scheduled: $cron_expr"
+  else
+    log_warn "crontab not available; skipping cron scheduling."
+  fi
+
+  find "$backup_dir" -type f \( -name "backup_*.tar.gz" -o -name "backup_*.zip" \) -mtime +7 -delete
+  log_info "Backups older than 7 days have been cleaned up."
+  log_info "----------------------------------------"
+
+  echo "Backup log saved at: $LOG_FILE"
+  echo "Last 10 log entries:"
+  tail -n 10 "$LOG_FILE"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi
-
-#now we start the backup process and write the output and error into log file
-if [ "$Format" = "tar" ]; then
-	cd "$(dirname "$Src_Dir")"
-	tar -czf "$Backup_File" "$(basename "$Src_Dir")" &>> "$Log_file"
-elif [ "$Format" = "zip" ]; then 
-	zip -r "$Backup_File" "$Src_Dir" &>> "$Log_file"
-fi
-
-#check the backup size and duration and write in log file
-Backup_Size=$(du -sh "$Backup_File" | awk '{print $1}')
-echo "Backup Size: $Backup_Size" >> "$Log_file"
-echo "Backup Duration: $SECONDS seconds" >> "$Log_file"
-echo "----------------------------------------" >> "$Log_file"
-
-
-#now check the result and write it into log file
-if [ $? -eq 0 ]; then
-	echo "Backup completed succesfully at: $(date)" >> "$Log_file"
-else
-	echo "Error: Backup failed at: $(date)" >> "$Log_file"
-fi
-
-#Add cronjob with backup interval
-if [ "$Backup_Interval" -eq 24 ]; then 	
-	(crontab -l 2>/dev/null; echo "0 0 * * * /bin/bash $(realpath "$0")") | crontab -
-	echo "Cron job added to run the backup script daily at midnight."
-else 
-	(crontab -l 2>/dev/null; echo "0 */$Backup_Interval * * * /bin/bash $(realpath "$0")") | crontab -
-	echo "Cron job added to run the backup script every $Backup_Interval hours."
-fi
-
-#delete backups older than 7 days
-find "$Backup_Dir" -type f -name "backup_*.tar.gz" -mtime +7 -exec rm {} \;
-find "$Backup_Dir" -type f -name "backup_*.zip" -mtime +7 -exec rm {} \;
-echo "Backups older than 7 days have been deleted." >> "$Log_file"
-
-
-#now we show the result
-echo "Backup log saved at: $Log_file"
-echo "Last 10 log entries:"
-tail -n 10 "$Log_file"
-
