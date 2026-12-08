@@ -12,8 +12,8 @@ A defensive, production-oriented Bash CLI and automation script for creating, sc
 - **Optional Encryption**: Supports AES-256-CBC PBKDF2 archive encryption (`--encrypt` with `--passphrase-file` or `BACKUP_PASSPHRASE`).
 - **Dry-Run Mode**: Preview backup actions safely with `-n` / `--dry-run`.
 - **Secure Logging & Rotation**: ISO-8601 structured logs with `0640` permissions, symlink protection, and automatic size-based rotation.
-- **Automated Scheduling**: Optional cron job setup with `-i` / `--schedule`.
-- **Retention Cleanup**: Cleans up backups older than `--retention-days` (default: 7 days).
+- **Automated Non-Interactive Scheduling**: Installs idempotent, properly quoted `cron` entries (`--schedule`, `--interval`, `--cron`, `--list-schedules`, `--unschedule`) tagged with job IDs.
+- **Safe Retention Cleanup**: Runs only after successful backups, enforces `--keep-min` recent backups, and removes expired `.sha256` sidecars cleanly (`--retention-days`, `--retention-only`).
 
 ## Prerequisites
 - **Linux/Unix Bash Environment** (`bash`, `tar`, `du`, `df`, `awk`, `find`, `wc`, `tail`).

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Step 7 - Safe Retention Policy & Non-Interactive Cron Scheduling
+- Replaced naive `find -mtime` cleanup with `prune_old_backups`, running only after successful backups, preserving at least `--keep-min` newest backups, removing matching `.sha256` sidecars, and supporting `--retention-only` + `--dry-run`.
+- Fixed cron scheduling to always emit non-interactive, POSIX-quoted commands (`--non-interactive`) tagged with `# automated-backup-script:<job_id>` for idempotent updates and deduplication.
+- Added `--cron`, `--job-id`, `--list-schedules`, and `--unschedule` options with pre-flight validation.
+- Expanded `tests/run_tests.sh` with retention protection, failure-preservation, mocked `crontab` idempotency/quoting/unschedule, and invalid cron tests.
+
 ### Step 6 - Integrity Verification, Checksums, Restore Mode & Optional Encryption
 - Added portable SHA-256 checksum generation (`<archive>.sha256`) and automatic post-backup archive verification (`--no-verify` to opt out).
 - Added standalone `--verify <archive>` mode validating checksums and archive structure.

@@ -13,6 +13,11 @@ BACKUP_DIR=""
 FORMAT="tar.gz"
 BACKUP_INTERVAL=""
 SCHEDULE=0
+CRON_EXPR=""
+JOB_ID=""
+LIST_SCHEDULES=0
+UNSCHEDULE=0
+RETENTION_ONLY=0
 RETENTION_DAYS=7
 KEEP_MIN=3
 EXCLUDE_FILE=""
@@ -53,9 +58,14 @@ Options:
   -d, --dest <dir>             Backup destination directory (default: ~/backup)
   -f, --format <fmt>           Archive format: tar.gz, tar, tar.xz, tar.zst, zip (default: tar.gz)
   -i, --interval <hours>       Backup interval in hours (1-24)
-      --schedule               Install/update cron schedule using --interval (default: 24h)
+      --cron <expr>            Custom 5-field cron expression (used with --schedule)
+      --schedule               Install/update idempotent cron schedule
+      --job-id <id>            Identifier tag for managed cron job
+      --list-schedules         List cron jobs managed by backup.sh
+      --unschedule             Remove managed cron job for --dest / --job-id
   -r, --retention-days <days>  Delete backups older than N days, 0 to disable (default: 7)
       --keep-min <count>       Minimum recent backups to retain (default: 3)
+      --retention-only         Run retention cleanup on --dest without creating a backup
   -e, --exclude <pattern>      Exclude pattern passed to archiver (repeatable)
       --exclude-from <file>    Read exclude patterns from file
   -c, --config <file>          Load settings from a key=value config file
@@ -285,6 +295,12 @@ load_config_file() {
           return 1
         fi
         ;;
+      CRON_EXPR)
+        CRON_EXPR="$val"
+        ;;
+      JOB_ID)
+        JOB_ID="$val"
+        ;;
       RETENTION_DAYS)
         if [[ ! "$val" =~ ^[0-9]+$ ]]; then
           log_error "Invalid RETENTION_DAYS '$val' in $file:$line_no"
@@ -469,6 +485,36 @@ parse_cli_args() {
         ;;
       --schedule)
         SCHEDULE=1
+        shift
+        ;;
+      --cron)
+        require_arg_value "$1" "$#"
+        CRON_EXPR="$2"
+        shift 2
+        ;;
+      --cron=*)
+        CRON_EXPR="${1#--cron=}"
+        shift
+        ;;
+      --job-id)
+        require_arg_value "$1" "$#"
+        JOB_ID="$2"
+        shift 2
+        ;;
+      --job-id=*)
+        JOB_ID="${1#--job-id=}"
+        shift
+        ;;
+      --list-schedules)
+        LIST_SCHEDULES=1
+        shift
+        ;;
+      --unschedule)
+        UNSCHEDULE=1
+        shift
+        ;;
+      --retention-only)
+        RETENTION_ONLY=1
         shift
         ;;
       -r|--retention-days)
@@ -1346,10 +1392,278 @@ restore_archive() {
   return 0
 }
 
+get_file_mtime_epoch() {
+  local file="$1"
+  local mtime=""
+  if mtime="$(stat -c '%Y' "$file" 2>/dev/null)" && [[ "$mtime" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$mtime"
+    return 0
+  fi
+  if mtime="$(stat -f '%m' "$file" 2>/dev/null)" && [[ "$mtime" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$mtime"
+    return 0
+  fi
+  return 1
+}
+
+prune_old_backups() {
+  local backup_dir="$1"
+  local retention_days="$2"
+  local keep_min="${3:-3}"
+  local dry_run="${4:-0}"
+  local now_epoch="${5:-$(date +%s)}"
+
+  if (( retention_days <= 0 )); then
+    log_debug "Retention pruning disabled (RETENTION_DAYS=$retention_days)."
+    return 0
+  fi
+
+  if [[ ! -d "$backup_dir" ]]; then
+    log_error "Backup directory does not exist for retention pruning: $backup_dir"
+    return 1
+  fi
+
+  local -a records=()
+  local file
+  while IFS= read -r -d '' file; do
+    local mtime
+    if mtime="$(get_file_mtime_epoch "$file")"; then
+      records+=("${mtime}"$'\t'"${file}")
+    fi
+  done < <(find "$backup_dir" -maxdepth 1 -type f \( \
+    -name "backup_*.tar.gz" -o -name "backup_*.tar.gz.enc" -o \
+    -name "backup_*.tar" -o -name "backup_*.tar.enc" -o \
+    -name "backup_*.tar.xz" -o -name "backup_*.tar.xz.enc" -o \
+    -name "backup_*.tar.zst" -o -name "backup_*.tar.zst.enc" -o \
+    -name "backup_*.zip" -o -name "backup_*.zip.enc" \
+  \) -print0)
+
+  if (( ${#records[@]} == 0 )); then
+    log_info "No backup archives found to evaluate for retention."
+    return 0
+  fi
+
+  local max_age_sec=$(( retention_days * 86400 ))
+  local idx=0
+  local pruned=0
+  local line
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    local mtime="${line%%$'\t'*}"
+    local arc="${line#*$'\t'}"
+
+    if (( idx < keep_min )); then
+      log_debug "Keeping recent backup ($((idx + 1))/$keep_min protected): $arc"
+      idx=$((idx + 1))
+      continue
+    fi
+    idx=$((idx + 1))
+
+    local age_sec=$(( now_epoch - mtime ))
+    if (( age_sec >= max_age_sec )); then
+      if (( dry_run == 1 )); then
+        log_info "[DRY-RUN] Would prune expired backup: $arc"
+        [[ -f "${arc}.sha256" ]] && log_info "[DRY-RUN] Would prune sidecar: ${arc}.sha256"
+      else
+        rm -f -- "$arc" "${arc}.sha256"
+        log_info "Pruned expired backup: $arc"
+      fi
+      pruned=$((pruned + 1))
+    fi
+  done < <(printf '%s\n' "${records[@]}" | sort -t $'\t' -k1,1nr)
+
+  log_info "Retention check complete: $pruned backup(s) pruned (kept at least $keep_min recent)."
+  return 0
+}
+
+shell_quote() {
+  local s="$1"
+  printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+derive_job_id() {
+  local backup_dir="$1"
+  local explicit_id="${2:-}"
+  if [[ -n "$explicit_id" ]]; then
+    if [[ ! "$explicit_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      log_error "Invalid --job-id '$explicit_id' (allowed: A-Z, a-z, 0-9, ., _, -)"
+      return 1
+    fi
+    printf '%s' "$explicit_id"
+    return 0
+  fi
+
+  local hash=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash="$(printf '%s' "$backup_dir" | sha256sum | awk '{print substr($1, 1, 8)}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    hash="$(printf '%s' "$backup_dir" | openssl dgst -sha256 | awk '{print substr($NF, 1, 8)}')"
+  else
+    hash="default"
+  fi
+  printf 'job_%s' "$hash"
+}
+
+build_cron_expr() {
+  local interval="${1:-24}"
+  local custom_expr="${2:-}"
+  if [[ -n "$custom_expr" ]]; then
+    local -a fields=()
+    local old_ifs="$IFS"
+    IFS=' '
+    read -r -a fields <<< "$custom_expr"
+    IFS="$old_ifs"
+    if (( ${#fields[@]} != 5 )); then
+      log_error "Invalid --cron expression '$custom_expr': expected exactly 5 fields."
+      return 1
+    fi
+    printf '%s' "${fields[*]}"
+    return 0
+  fi
+
+  if [[ ! "$interval" =~ ^[0-9]+$ ]] || (( interval < 1 || interval > 24 )); then
+    log_error "Invalid backup interval '$interval' (expected 1-24)."
+    return 1
+  fi
+  if (( interval == 24 )); then
+    printf '0 0 * * *'
+  else
+    printf '0 */%s * * *' "$interval"
+  fi
+}
+
+build_cron_command() {
+  local self_path="$1"
+  local cmd="/bin/bash $(shell_quote "$self_path") --non-interactive"
+
+  if [[ -n "${CONFIG_FILE:-}" ]]; then
+    cmd+=" --config $(shell_quote "$(canonicalize_path "$CONFIG_FILE")")"
+  else
+    local src
+    for src in "${SOURCES[@]}"; do
+      cmd+=" --source $(shell_quote "$src")"
+    done
+    cmd+=" --dest $(shell_quote "$BACKUP_DIR") --format $(shell_quote "$FORMAT")"
+    cmd+=" --retention-days $(shell_quote "$RETENTION_DAYS") --keep-min $(shell_quote "$KEEP_MIN")"
+    if (( ${#EXCLUDES[@]} > 0 )); then
+      local pat
+      for pat in "${EXCLUDES[@]}"; do
+        [[ -n "$pat" ]] && cmd+=" --exclude $(shell_quote "$pat")"
+      done
+    fi
+    if [[ -n "${EXCLUDE_FILE:-}" ]]; then
+      cmd+=" --exclude-from $(shell_quote "$(canonicalize_path "$EXCLUDE_FILE")")"
+    fi
+    if (( ENCRYPT == 1 )); then
+      cmd+=" --encrypt"
+      if [[ -n "${PASSPHRASE_FILE:-}" ]]; then
+        cmd+=" --passphrase-file $(shell_quote "$(canonicalize_path "$PASSPHRASE_FILE")")"
+      fi
+    fi
+    (( VERIFY == 0 )) && cmd+=" --no-verify"
+    (( SKIP_SPACE_CHECK == 1 )) && cmd+=" --skip-space-check"
+  fi
+  printf '%s' "$cmd"
+}
+
+install_cron_schedule() {
+  local self_path="$1"
+  local cron_expr="$2"
+  local job_id="$3"
+
+  if ! command -v crontab >/dev/null 2>&1; then
+    log_warn "crontab not available; skipping cron scheduling."
+    return 0
+  fi
+
+  local marker="# automated-backup-script:${job_id}"
+  local cron_cmd
+  cron_cmd="$(build_cron_command "$self_path")"
+  local entry="${cron_expr} ${cron_cmd} ${marker}"
+
+  if (( DRY_RUN == 1 )); then
+    log_info "[DRY-RUN] Would install cron entry: $entry"
+    return 0
+  fi
+
+  local existing=""
+  existing="$(crontab -l 2>/dev/null || true)"
+  local filtered=""
+  if [[ -n "$existing" ]]; then
+    filtered="$(printf '%s\n' "$existing" | grep -F -v -- "$marker" || true)"
+  fi
+
+  {
+    [[ -n "$filtered" ]] && printf '%s\n' "$filtered"
+    printf '%s\n' "$entry"
+  } | crontab -
+  log_info "Cron job scheduled ($job_id): $cron_expr"
+}
+
+list_cron_schedules() {
+  if ! command -v crontab >/dev/null 2>&1; then
+    log_error "crontab command not found."
+    return 1
+  fi
+  local current=""
+  current="$(crontab -l 2>/dev/null || true)"
+  local matches=""
+  matches="$(printf '%s\n' "$current" | grep -F -- "# automated-backup-script:" || true)"
+  if [[ -z "$matches" ]]; then
+    log_info "No automated-backup-script cron schedules found."
+  else
+    printf '%s\n' "$matches"
+  fi
+}
+
+remove_cron_schedule() {
+  local job_id="$1"
+  if ! command -v crontab >/dev/null 2>&1; then
+    log_error "crontab command not found."
+    return 1
+  fi
+  local marker="# automated-backup-script:${job_id}"
+  local current=""
+  current="$(crontab -l 2>/dev/null || true)"
+  if [[ -z "$current" ]] || ! printf '%s\n' "$current" | grep -F -q -- "$marker"; then
+    log_warn "No managed cron schedule found for job '$job_id'."
+    return 0
+  fi
+  local filtered=""
+  filtered="$(printf '%s\n' "$current" | grep -F -v -- "$marker" || true)"
+  if [[ -z "$filtered" ]]; then
+    printf '' | crontab -
+  else
+    printf '%s\n' "$filtered" | crontab -
+  fi
+  log_info "Removed cron schedule for job '$job_id'."
+}
+
 main() {
   trap cleanup EXIT INT TERM
 
   parse_cli_args "$@"
+
+  if (( LIST_SCHEDULES == 1 )); then
+    list_cron_schedules
+    return 0
+  fi
+
+  if (( UNSCHEDULE == 1 )); then
+    local unsched_dir
+    unsched_dir="$(canonicalize_path "${BACKUP_DIR:-$HOME/backup}")"
+    local uid
+    uid="$(derive_job_id "$unsched_dir" "$JOB_ID")"
+    remove_cron_schedule "$uid"
+    return 0
+  fi
+
+  if (( RETENTION_ONLY == 1 )); then
+    local ret_dir
+    ret_dir="$(canonicalize_path "${BACKUP_DIR:-$HOME/backup}")"
+    prune_old_backups "$ret_dir" "$RETENTION_DAYS" "$KEEP_MIN" "$DRY_RUN"
+    return 0
+  fi
 
   if [[ -n "$VERIFY_TARGET" && -n "$RESTORE_TARGET" ]]; then
     log_error "Cannot specify both --verify and --restore in the same invocation."
@@ -1411,6 +1725,10 @@ main() {
   check_self_inclusion "$BACKUP_DIR" "${SOURCES[@]}"
   check_dependencies "$FORMAT"
   check_disk_space "$BACKUP_DIR" "${SOURCES[@]}"
+  if (( SCHEDULE == 1 )); then
+    build_cron_expr "${BACKUP_INTERVAL:-24}" "$CRON_EXPR" >/dev/null
+    derive_job_id "$BACKUP_DIR" "$JOB_ID" >/dev/null
+  fi
 
   if (( QUIET == 0 )); then
     echo "======================================================"
@@ -1449,9 +1767,16 @@ main() {
     (( VERIFY == 1 )) && log_info "[DRY-RUN] Would verify archive integrity and generate SHA-256 checksum"
     (( ENCRYPT == 1 )) && log_info "[DRY-RUN] Would encrypt archive with OpenSSL AES-256-CBC"
     if (( SCHEDULE == 1 )); then
-      log_info "[DRY-RUN] Would configure cron interval: ${BACKUP_INTERVAL:-24} hour(s)"
+      local dry_expr dry_job
+      dry_expr="$(build_cron_expr "${BACKUP_INTERVAL:-24}" "$CRON_EXPR")"
+      dry_job="$(derive_job_id "$BACKUP_DIR" "$JOB_ID")"
+      local self_path
+      self_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+      install_cron_schedule "$self_path" "$dry_expr" "$dry_job"
     fi
-    if (( RETENTION_DAYS > 0 )); then
+    if (( RETENTION_DAYS > 0 )) && [[ -d "$BACKUP_DIR" ]]; then
+      prune_old_backups "$BACKUP_DIR" "$RETENTION_DAYS" "$KEEP_MIN" 1
+    elif (( RETENTION_DAYS > 0 )); then
       log_info "[DRY-RUN] Would prune backups older than $RETENTION_DAYS day(s) (keeping min $KEEP_MIN)"
     fi
     return 0
@@ -1495,25 +1820,14 @@ main() {
   fi
 
   if (( SCHEDULE == 1 )); then
-    local interval="${BACKUP_INTERVAL:-24}"
-    if command -v crontab >/dev/null 2>&1; then
-      local self_path
-      self_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-      local cron_expr="0 */$interval * * *"
-      if (( interval == 24 )); then
-        cron_expr="0 0 * * *"
-      fi
-      (crontab -l 2>/dev/null || true; printf '%s /bin/bash "%s" --non-interactive --source "%s" --dest "%s" --format "%s"\n' "$cron_expr" "$self_path" "${SOURCES[0]}" "$BACKUP_DIR" "$FORMAT") | crontab -
-      log_info "Cron job scheduled: $cron_expr"
-    else
-      log_warn "crontab not available; skipping cron scheduling."
-    fi
+    local self_path cron_expr job_id
+    self_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+    cron_expr="$(build_cron_expr "${BACKUP_INTERVAL:-24}" "$CRON_EXPR")"
+    job_id="$(derive_job_id "$BACKUP_DIR" "$JOB_ID")"
+    install_cron_schedule "$self_path" "$cron_expr" "$job_id"
   fi
 
-  if (( RETENTION_DAYS > 0 )); then
-    find "$BACKUP_DIR" -type f \( -name "backup_*.tar.gz" -o -name "backup_*.tar" -o -name "backup_*.tar.xz" -o -name "backup_*.tar.zst" -o -name "backup_*.zip" \) -mtime "+$RETENTION_DAYS" -delete
-    log_info "Backups older than $RETENTION_DAYS days have been cleaned up."
-  fi
+  prune_old_backups "$BACKUP_DIR" "$RETENTION_DAYS" "$KEEP_MIN" 0
   log_info "----------------------------------------"
 
   if (( QUIET == 0 )); then

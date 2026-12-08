@@ -470,6 +470,109 @@ else
   pass "openssl not installed; skipping encryption test"
 fi
 
+# Test 27: Retention keeps KEEP_MIN newest backups even when older than RETENTION_DAYS and prunes expired + .sha256 sidecars
+mkdir -p "$TMP_DIR/ret_dir"
+now_epoch="$(date +%s)"
+old1_ts="$(date -d "@$((now_epoch - 20 * 86400))" +"%Y%m%d%H%M.%S")"
+old2_ts="$(date -d "@$((now_epoch - 15 * 86400))" +"%Y%m%d%H%M.%S")"
+old3_ts="$(date -d "@$((now_epoch - 10 * 86400))" +"%Y%m%d%H%M.%S")"
+old4_ts="$(date -d "@$((now_epoch - 8 * 86400))" +"%Y%m%d%H%M.%S")"
+new_ts="$(date -d "@$((now_epoch - 1 * 86400))" +"%Y%m%d%H%M.%S")"
+
+for f_pair in \
+  "backup_2026-01-01_00-00-01.tar.gz:$old1_ts" \
+  "backup_2026-01-02_00-00-01.tar.gz:$old2_ts" \
+  "backup_2026-01-03_00-00-01.tar.gz:$old3_ts" \
+  "backup_2026-01-04_00-00-01.tar.gz:$old4_ts" \
+  "backup_2026-01-05_00-00-01.tar.gz:$new_ts"; do
+  fname="${f_pair%%:*}"
+  fts="${f_pair##*:}"
+  touch "$TMP_DIR/ret_dir/$fname" "$TMP_DIR/ret_dir/${fname}.sha256"
+  touch -t "$fts" "$TMP_DIR/ret_dir/$fname" "$TMP_DIR/ret_dir/${fname}.sha256"
+done
+
+# Dry-run retention must delete nothing
+"$ROOT_DIR/backup.sh" --retention-only -d "$TMP_DIR/ret_dir" -r 7 --keep-min 3 --dry-run >/dev/null
+if [[ -f "$TMP_DIR/ret_dir/backup_2026-01-01_00-00-01.tar.gz" ]]; then
+  pass "--retention-only --dry-run preserves all backups"
+else
+  fail "--retention-only --dry-run deleted files"
+fi
+
+# Real retention with keep-min=3 and retention=7 must keep 3 newest (03, 04, 05) and delete 01, 02 + their .sha256
+"$ROOT_DIR/backup.sh" --retention-only -d "$TMP_DIR/ret_dir" -r 7 --keep-min 3 >/dev/null
+if [[ ! -f "$TMP_DIR/ret_dir/backup_2026-01-01_00-00-01.tar.gz" ]] &&
+   [[ ! -f "$TMP_DIR/ret_dir/backup_2026-01-01_00-00-01.tar.gz.sha256" ]] &&
+   [[ ! -f "$TMP_DIR/ret_dir/backup_2026-01-02_00-00-01.tar.gz" ]] &&
+   [[ -f "$TMP_DIR/ret_dir/backup_2026-01-03_00-00-01.tar.gz" ]] &&
+   [[ -f "$TMP_DIR/ret_dir/backup_2026-01-04_00-00-01.tar.gz" ]] &&
+   [[ -f "$TMP_DIR/ret_dir/backup_2026-01-05_00-00-01.tar.gz" ]]; then
+  pass "Retention protects keep-min newest backups and removes expired archives + sidecars"
+else
+  fail "Retention pruning did not keep/delete expected files"
+fi
+
+# Test 28: Failed backup does NOT delete old backups
+mkdir -p "$TMP_DIR/fail_ret"
+touch "$TMP_DIR/fail_ret/backup_2020-01-01_00-00-01.tar.gz"
+touch -t "$old1_ts" "$TMP_DIR/fail_ret/backup_2020-01-01_00-00-01.tar.gz"
+if ! "$ROOT_DIR/backup.sh" -s "$TMP_DIR/missing_src_123" -d "$TMP_DIR/fail_ret" -r 7 --keep-min 0 --non-interactive 2>/dev/null &&
+   [[ -f "$TMP_DIR/fail_ret/backup_2020-01-01_00-00-01.tar.gz" ]]; then
+  pass "Failed backup preserves existing archives without running retention cleanup"
+else
+  fail "Failed backup triggered cleanup or unexpectedly succeeded"
+fi
+
+# Test 29: Idempotent non-interactive cron scheduling, listing, and unschedule (mocked crontab)
+mkdir -p "$TMP_DIR/mock_bin" "$TMP_DIR/cron_src" "$TMP_DIR/cron dest"
+echo "cron_data" > "$TMP_DIR/cron_src/data.txt"
+: > "$TMP_DIR/mock_crontab.txt"
+
+cat > "$TMP_DIR/mock_bin/crontab" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+STORE="$TMP_DIR/mock_crontab.txt"
+if [[ "\${1:-}" == "-l" ]]; then
+  cat "\$STORE"
+elif [[ "\${1:-}" == "-" ]]; then
+  cat > "\$STORE"
+else
+  exit 1
+fi
+EOF
+chmod +x "$TMP_DIR/mock_bin/crontab"
+
+# Seed an unrelated user cron line to confirm it is preserved
+echo "15 3 * * * /usr/local/bin/other_job" > "$TMP_DIR/mock_crontab.txt"
+
+PATH="$TMP_DIR/mock_bin:$PATH" "$ROOT_DIR/backup.sh" -s "$TMP_DIR/cron_src" -d "$TMP_DIR/cron dest" -f tar.gz -i 6 --schedule --job-id testjob --non-interactive >/dev/null
+PATH="$TMP_DIR/mock_bin:$PATH" "$ROOT_DIR/backup.sh" -s "$TMP_DIR/cron_src" -d "$TMP_DIR/cron dest" -f tar.gz -i 12 --schedule --job-id testjob --non-interactive >/dev/null
+
+job_count="$(grep -c '# automated-backup-script:testjob' "$TMP_DIR/mock_crontab.txt" || true)"
+listed="$(PATH="$TMP_DIR/mock_bin:$PATH" "$ROOT_DIR/backup.sh" --list-schedules)"
+if (( job_count == 1 )) &&
+   grep -q '15 3 \* \* \* /usr/local/bin/other_job' "$TMP_DIR/mock_crontab.txt" &&
+   [[ "$listed" == *"0 */12 * * *"* && "$listed" == *"--non-interactive"* && "$listed" == *"'$TMP_DIR/cron dest'"* ]]; then
+  pass "Cron scheduling is idempotent, non-interactive, properly quoted, and preserves existing jobs"
+else
+  fail "Cron scheduling failed (count=$job_count, listed=$listed)"
+fi
+
+PATH="$TMP_DIR/mock_bin:$PATH" "$ROOT_DIR/backup.sh" --unschedule --job-id testjob >/dev/null
+if ! grep -q '# automated-backup-script:testjob' "$TMP_DIR/mock_crontab.txt" &&
+   grep -q '15 3 \* \* \* /usr/local/bin/other_job' "$TMP_DIR/mock_crontab.txt"; then
+  pass "--unschedule removes managed cron entry cleanly without touching other jobs"
+else
+  fail "--unschedule failed"
+fi
+
+# Test 30: Invalid --cron expression fails fast
+if ! "$ROOT_DIR/backup.sh" -s "$TMP_DIR/cron_src" -d "$TMP_DIR/cron dest" --schedule --cron "invalid expr" --non-interactive 2>/dev/null; then
+  pass "Invalid --cron expression rejected cleanly"
+else
+  fail "Invalid --cron expression was accepted"
+fi
+
 echo "Summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1
