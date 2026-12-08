@@ -123,7 +123,7 @@ fi
 
 # Test 6: run_archive captures real failure and cleans up partial temp file
 mkdir -p "$TMP_DIR/dest"
-if run_archive "tar.gz" "$TMP_DIR/nonexistent_source" "$TMP_DIR/dest/fail.tar.gz" 2>/dev/null; then
+if run_archive "tar.gz" "$TMP_DIR/dest/fail.tar.gz" "$TMP_DIR/nonexistent_source" 2>/dev/null; then
   fail "run_archive should fail on nonexistent source"
 else
   if [[ ! -e "$TMP_DIR/dest/fail.tar.gz" ]] && ! find "$TMP_DIR/dest" -name '*.tmp*' | grep -q .; then
@@ -330,6 +330,57 @@ if (
   pass "Concurrency lock blocks concurrent execution and releases cleanly"
 else
   fail "Concurrency lock behavior failed"
+fi
+
+# Test 21: Multi-source backup with --exclude and --exclude-from
+mkdir -p "$TMP_DIR/multi_a" "$TMP_DIR/multi_b" "$TMP_DIR/multi_dest"
+echo "alpha" > "$TMP_DIR/multi_a/keep.txt"
+echo "skip_tmp" > "$TMP_DIR/multi_a/skip.tmp"
+echo "beta" > "$TMP_DIR/multi_b/include.txt"
+echo "skip_log" > "$TMP_DIR/multi_b/debug.log"
+cat > "$TMP_DIR/excludes.txt" <<'EOF'
+# Ignore logs
+*.log
+EOF
+
+if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/multi_a" -s "$TMP_DIR/multi_b" -d "$TMP_DIR/multi_dest" -f tar.gz -e '*.tmp' --exclude-from "$TMP_DIR/excludes.txt" --non-interactive >/dev/null; then
+  multi_arc="$(find "$TMP_DIR/multi_dest" -maxdepth 1 -name 'backup_*.tar.gz' | head -n 1)"
+  listing="$(tar -tzf "$multi_arc")"
+  if [[ "$listing" == *"keep.txt"* && "$listing" == *"include.txt"* && "$listing" != *"skip.tmp"* && "$listing" != *"debug.log"* ]]; then
+    pass "Multi-source backup applies --exclude and --exclude-from across all sources"
+  else
+    fail "Multi-source archive contents unexpected: $listing"
+  fi
+else
+  fail "Multi-source backup command failed"
+fi
+
+# Test 22: Additional tar formats (uncompressed tar and tar.xz)
+mkdir -p "$TMP_DIR/fmt_dest"
+if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/multi_a" -d "$TMP_DIR/fmt_dest" -f tar --non-interactive >/dev/null; then
+  tar_arc="$(find "$TMP_DIR/fmt_dest" -maxdepth 1 -name 'backup_*.tar' | head -n 1)"
+  if [[ -n "$tar_arc" ]] && tar -tf "$tar_arc" | grep -q "keep.txt"; then
+    pass "Uncompressed tar format works"
+  else
+    fail "Uncompressed tar archive missing expected contents"
+  fi
+else
+  fail "Uncompressed tar backup failed"
+fi
+
+if command -v xz >/dev/null 2>&1; then
+  if "$ROOT_DIR/backup.sh" -s "$TMP_DIR/multi_a" -d "$TMP_DIR/fmt_dest" -f tar.xz --non-interactive >/dev/null; then
+    xz_arc="$(find "$TMP_DIR/fmt_dest" -maxdepth 1 -name 'backup_*.tar.xz' | head -n 1)"
+    if [[ -n "$xz_arc" ]] && tar -tJf "$xz_arc" | grep -q "keep.txt"; then
+      pass "tar.xz format works"
+    else
+      fail "tar.xz archive missing expected contents"
+    fi
+  else
+    fail "tar.xz backup failed"
+  fi
+else
+  pass "xz not installed; skipping tar.xz test"
 fi
 
 echo "Summary: $PASS_COUNT passed, $FAIL_COUNT failed"

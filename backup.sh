@@ -900,51 +900,123 @@ prompt_interactive_wizard() {
   fi
 }
 
+load_exclude_file() {
+  local file="$1"
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    log_error "Exclude file not found or unreadable: $file"
+    return 1
+  fi
+  local raw_line=""
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    local pat
+    pat="$(trim_ws "${raw_line%$'\r'}")"
+    [[ -z "$pat" || "${pat:0:1}" == "#" ]] && continue
+    EXCLUDES+=("$pat")
+  done < "$file"
+  return 0
+}
+
+warn_duplicate_basenames() {
+  local -A seen_names=()
+  local src base
+  for src in "$@"; do
+    base="$(basename "$src")"
+    if [[ -n "${seen_names[$base]:-}" ]]; then
+      log_warn "Multiple sources share basename '$base' (${seen_names[$base]} and $src); entries may overlap in archive."
+    else
+      seen_names[$base]="$src"
+    fi
+  done
+}
+
 run_archive() {
   local format="$1"
-  local src_dir="$2"
-  local target_file="$3"
+  local target_file="$2"
+  shift 2
+  local -a sources=("$@")
+
+  if (( ${#sources[@]} == 0 )); then
+    log_error "run_archive called with no sources"
+    return 1
+  fi
+
   local tmp_file="${target_file}.tmp.$$"
+  local log_target="${LOG_FILE:-/dev/null}"
 
   TEMP_ARCHIVE="$tmp_file"
   local status=0
 
-  local -a tar_args=()
-  local pat
-  for pat in "${AUTO_EXCLUDES[@]:-}" "${EXCLUDES[@]:-}"; do
-    [[ -n "$pat" ]] && tar_args+=("--exclude=$pat")
-  done
-
-  case "$format" in
-    tar.gz) tar_args+=("-czf" "$tmp_file") ;;
-    tar.xz) tar_args+=("-cJf" "$tmp_file") ;;
-    tar.zst) tar_args+=("--zstd" "-cf" "$tmp_file") ;;
-    tar) tar_args+=("-cf" "$tmp_file") ;;
-  esac
-
   if [[ "$format" == "zip" ]]; then
-    if zip -r "$tmp_file" "$src_dir" >> "$LOG_FILE" 2>&1; then
-      mv -f "$tmp_file" "$target_file"
-      TEMP_ARCHIVE=""
-      status=0
-    else
-      status=$?
-      rm -f -- "$tmp_file"
-      TEMP_ARCHIVE=""
-    fi
+    local -a zip_excl=()
+    local pat
+    for pat in "${AUTO_EXCLUDES[@]:-}" "${EXCLUDES[@]:-}"; do
+      [[ -n "$pat" ]] && zip_excl+=("-x" "$pat" "*/$pat" "$pat/*" "*/$pat/*")
+    done
+
+    local src parent base
+    for src in "${sources[@]}"; do
+      if [[ "$src" == "/" ]]; then
+        parent="/"
+        base="."
+      else
+        parent="$(dirname "$src")"
+        base="$(basename "$src")"
+      fi
+      if ( cd "$parent" && zip -r "$tmp_file" "$base" "${zip_excl[@]}" ) >> "$log_target" 2>&1; then
+        status=0
+      else
+        status=$?
+        break
+      fi
+    done
   else
-    if tar "${tar_args[@]}" -C "$(dirname "$src_dir")" "$(basename "$src_dir")" >> "$LOG_FILE" 2>&1; then
-      mv -f "$tmp_file" "$target_file"
-      TEMP_ARCHIVE=""
+    local -a tar_args=()
+    local pat
+    for pat in "${AUTO_EXCLUDES[@]:-}" "${EXCLUDES[@]:-}"; do
+      [[ -n "$pat" ]] && tar_args+=("--exclude=$pat")
+    done
+
+    case "$format" in
+      tar.gz) tar_args+=("-czf" "$tmp_file") ;;
+      tar.xz) tar_args+=("-cJf" "$tmp_file") ;;
+      tar.zst) tar_args+=("--zstd" "-cf" "$tmp_file") ;;
+      tar) tar_args+=("-cf" "$tmp_file") ;;
+      *)
+        log_error "Unsupported format: $format"
+        TEMP_ARCHIVE=""
+        return 1
+        ;;
+    esac
+
+    local src parent base
+    for src in "${sources[@]}"; do
+      if [[ "$src" == "/" ]]; then
+        parent="/"
+        base="."
+      else
+        parent="$(dirname "$src")"
+        base="$(basename "$src")"
+      fi
+      tar_args+=("-C" "$parent" "$base")
+    done
+
+    if tar "${tar_args[@]}" >> "$log_target" 2>&1; then
       status=0
     else
       status=$?
-      rm -f -- "$tmp_file"
-      TEMP_ARCHIVE=""
     fi
   fi
 
-  return "$status"
+  if (( status == 0 )) && [[ -s "$tmp_file" ]]; then
+    mv -f "$tmp_file" "$target_file"
+    TEMP_ARCHIVE=""
+    return 0
+  else
+    (( status == 0 )) && status=1
+    rm -f -- "$tmp_file"
+    TEMP_ARCHIVE=""
+    return "$status"
+  fi
 }
 
 archive_extension_for() {
@@ -999,6 +1071,10 @@ main() {
   done
 
   validate_dest_dir "$BACKUP_DIR"
+  if [[ -n "$EXCLUDE_FILE" ]]; then
+    load_exclude_file "$EXCLUDE_FILE"
+  fi
+  warn_duplicate_basenames "${SOURCES[@]}"
   check_self_inclusion "$BACKUP_DIR" "${SOURCES[@]}"
   check_dependencies "$FORMAT"
   check_disk_space "$BACKUP_DIR" "${SOURCES[@]}"
@@ -1053,14 +1129,14 @@ main() {
   log_info "Destination: $BACKUP_DIR"
   log_info "Format: $FORMAT"
 
-  if run_archive "$FORMAT" "${SOURCES[0]}" "$backup_file"; then
+  if run_archive "$FORMAT" "$backup_file" "${SOURCES[@]}"; then
     local backup_size
     backup_size="$(du -sh "$backup_file" | awk '{print $1}')"
     log_info "Backup completed successfully: $backup_file"
     log_info "Backup Size: $backup_size"
     log_info "Backup Duration: $SECONDS seconds"
   else
-    log_error "Backup failed for source '${SOURCES[0]}'"
+    log_error "Backup failed for sources: ${SOURCES[*]}"
     exit 1
   fi
 

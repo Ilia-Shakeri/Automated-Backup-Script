@@ -7,7 +7,7 @@ A defensive, production-oriented Bash CLI and automation script for creating, sc
 - **Defensive Execution**: Runs with `set -Eeuo pipefail`, `EXIT`/`INT`/`TERM` cleanup traps, and pre-run dependency checks.
 - **Path Safety & Self-Exclusion**: Canonicalizes paths, safely expands `~`, handles spaces in filenames, verifies read/write permissions, and automatically excludes `BACKUP_DIR` when nested inside a source directory.
 - **Pre-Flight Space & Concurrency Guards**: Checks available destination disk space (`df` vs `du`, overridable with `--skip-space-check`) and prevents overlapping runs using `flock` (with atomic `mkdir` fallback).
-- **Flexible Backup Formats**: Supports `tar.gz`, `tar`, `tar.xz`, `tar.zst`, and `zip` with atomic temp-file writes.
+- **Flexible Multi-Source Archiving**: Supports backing up multiple `--source` paths into `tar.gz`, `tar`, `tar.xz`, `tar.zst`, and `zip` with `--exclude` and `--exclude-from` patterns and atomic temp-file writes.
 - **Dry-Run Mode**: Preview backup actions safely with `-n` / `--dry-run`.
 - **Secure Logging & Rotation**: ISO-8601 structured logs with `0640` permissions, symlink protection, and automatic size-based rotation.
 - **Automated Scheduling**: Optional cron job setup with `-i` / `--schedule`.

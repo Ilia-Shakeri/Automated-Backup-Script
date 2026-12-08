@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Step 5 - Multi-Source Atomic Archiving Engine & Exclusions
+- Upgraded `run_archive` to support multiple `--source` paths cleanly without polluting the caller's working directory (`tar -C` and subshell `cd` for `zip`).
+- Added `--exclude-from` file loader (`load_exclude_file`) supporting comments and uniform exclusions across `tar*` and `zip`.
+- Added duplicate source basename warnings (`warn_duplicate_basenames`) and non-empty archive verification before atomic `mv`.
+- Expanded `tests/run_tests.sh` with multi-source, `--exclude`, `--exclude-from`, `tar`, and `tar.xz` tests.
+
 ### Step 4 - Path Canonicalization, Self-Exclusion, Permissions, Disk Space & Locking
 - Added `expand_tilde`, `canonicalize_path`, `is_subpath`, and `nearest_existing_ancestor` for safe handling of `~`, spaces, relative paths, and trailing slashes.
 - Added self-inclusion protection (`check_self_inclusion`) that rejects `dest == src` and auto-excludes `BACKUP_DIR` when nested inside a source directory.
